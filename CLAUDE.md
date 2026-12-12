@@ -60,6 +60,9 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   world) built from `js-runtime/` by `mise run wasm:js-runtime` and committed. Its own
   workspace and lockfile: wasmtime needs Rust 1.96, the workspace's MSRV is 1.94 (sqlx 0.9's). Its tests
   upload `tests/fixtures/testkit-v*.wasm` (committed; rebuilt by `mise run wasm:fixtures`).
+  `jobs` is a prototype of workers as components: the `ishikari:jobs/worker` world
+  (`wit-jobs/jobs.wit`, WASI 0.3), run by `WorkerHost`; its test runs `tests/fixtures/fanout.wasm`
+  (built for `wasm32-wasip3`, Rust 1.100). See `docs/wasm-workers.md`.
 
 ### Core components (`ishikari/src`)
 

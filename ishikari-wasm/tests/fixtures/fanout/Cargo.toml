@@ -1,0 +1,24 @@
+# A worker for ishikari-wasm's tests and an example of the `ishikari:jobs/worker` world, built by
+# `mise run wasm:fixtures` into `../fanout.wasm`. Not a workspace member: it builds for
+# wasm32-wasip3.
+[package]
+name = "fanout"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = "1"
+wit-bindgen = "0.64.1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
+
+[workspace]

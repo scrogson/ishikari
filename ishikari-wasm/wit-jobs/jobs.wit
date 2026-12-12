@@ -1,0 +1,161 @@
+package ishikari:jobs@0.1.0;
+
+/// What a job is, how its run ends, and how new jobs are asked for.
+interface types {
+    /// A JSON document, as text.
+    type json = string;
+
+    enum job-state {
+        available,
+        scheduled,
+        pending,
+        executing,
+        retryable,
+        completed,
+        discarded,
+        cancelled,
+    }
+
+    /// The job being run: a read-only view of `ishikari::Job`.
+    record job-info {
+        id: s64,
+        queue: string,
+        worker: string,
+        /// 1 on the first run.
+        attempt: s32,
+        max-attempts: s32,
+        priority: s32,
+        tags: list<string>,
+        meta: option<json>,
+        /// Unix milliseconds.
+        inserted-at: s64,
+        /// Unix milliseconds.
+        scheduled-at: s64,
+        workflow-id: option<s64>,
+    }
+
+    /// How a run ended, when it didn't fail. A failure is the `err` of `perform`: retried, or
+    /// discarded on the last attempt.
+    variant outcome {
+        complete(option<string>),
+        cancel(option<string>),
+        /// Run again in this many seconds, without spending an attempt.
+        snooze(u64),
+    }
+
+    record unique {
+        key: option<string>,
+        /// The arg fields the key is built from; all of them when none.
+        args: option<list<string>>,
+        period-secs: option<u64>,
+        states: option<list<job-state>>,
+    }
+
+    record insert-opts {
+        queue: option<string>,
+        priority: option<s32>,
+        /// Seconds from now; `schedule-at` wins when both are given.
+        schedule-in: option<u64>,
+        /// Unix milliseconds.
+        schedule-at: option<s64>,
+        max-attempts: option<s32>,
+        tags: list<string>,
+        meta: option<json>,
+        unique: option<unique>,
+    }
+
+    record new-job {
+        /// A worker the host knows: a Rust worker's name, or `module:<name>` for a module.
+        worker: string,
+        /// A JSON object.
+        args: json,
+        opts: insert-opts,
+    }
+
+    variant insert-error {
+        /// The module wasn't granted this worker or queue.
+        denied(string),
+        invalid(string),
+        /// Over the module's limit of inserts per run.
+        too-many,
+        storage(string),
+    }
+}
+
+/// The run in progress.
+interface job {
+    /// Milliseconds left before the run's deadline.
+    remaining: func() -> u64;
+    /// Whether the engine is shutting down and would like the run to end early.
+    stopping: func() -> bool;
+}
+
+/// Asking for more work.
+interface client {
+    use types.{json, new-job, insert-error, job-state};
+
+    record inserted {
+        id: s64,
+        duplicate: bool,
+    }
+
+    variant workflow {
+        /// Each step runs after the one before.
+        pipeline(list<new-job>),
+        /// Named steps, each with the names of the steps it runs after.
+        dag(list<tuple<string, new-job, list<string>>>),
+    }
+
+    /// Insert `job` when the run's outcome is recorded, in the same transaction: a run that
+    /// fails inserts nothing, and a run retried after a crash doesn't insert twice. No id until
+    /// then.
+    enqueue: func(job: new-job) -> result<_, insert-error>;
+
+    /// Start a workflow when the run's outcome is recorded, like `enqueue`.
+    start-workflow: func(name: string, flow: workflow, metadata: option<json>) -> result<_, insert-error>;
+
+    /// Insert `job` now, in a transaction of its own: for a component with no run.
+    insert: async func(job: new-job) -> result<inserted, insert-error>;
+
+    /// The state of a job this module inserted.
+    state: async func(id: s64) -> option<job-state>;
+}
+
+interface log {
+    enum level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    /// Add a line to the run's logs.
+    log: func(level: level, message: string);
+}
+
+/// The host's secrets, as placeholders (`{{secret:NAME}}`), never their values. The host puts
+/// the value in place of a placeholder in an HTTP request's headers, to the hosts the secret is
+/// bound to only.
+interface secrets {
+    get: func(name: string) -> result<string, string>;
+}
+
+/// A job's code.
+world worker {
+    use types.{job-info, json, outcome};
+
+    import job;
+    import client;
+    import log;
+    import secrets;
+    import wasi:http/client@0.3.0;
+
+    /// Run the job, given its args (a JSON object).
+    export perform: async func(job: job-info, args: json) -> result<outcome, string>;
+}
+
+/// A component that only asks for work: what other runtimes' adapters serve.
+world producer {
+    import client;
+}

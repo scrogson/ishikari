@@ -59,6 +59,7 @@
 //! [`BoundSecret::hosts`]: ishikari::secrets::BoundSecret::hosts
 //! [`NodeTypes::modules`]: ishikari::execution::NodeTypes::modules
 
+pub mod jobs;
 mod nesting;
 mod output;
 mod redact;

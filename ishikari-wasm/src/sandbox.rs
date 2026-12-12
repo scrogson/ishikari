@@ -260,7 +260,7 @@ impl script::Host for Sandbox {
 
 /// Whether `allowed` lets a request reach `host` on `port`: an entry is a host (any port), a
 /// `host:port`, or `*.domain` (its subdomains).
-fn allows(allowed: &[String], host: &str, port: u16) -> bool {
+pub(crate) fn allows(allowed: &[String], host: &str, port: u16) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     allowed.iter().any(|entry| {
         let entry = entry.trim().to_ascii_lowercase();
@@ -285,7 +285,7 @@ fn allows(allowed: &[String], host: &str, port: u16) -> bool {
 const PLACEHOLDER: &str = "{{secret:";
 
 /// The text before the first placeholder in `text`, its secret's name, and the text after it.
-fn placeholder(text: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn placeholder(text: &str) -> Option<(&str, &str, &str)> {
     let start = text.find(PLACEHOLDER)?;
     let name_start = start + PLACEHOLDER.len();
     let length = text[name_start..].find("}}")?;
@@ -294,7 +294,7 @@ fn placeholder(text: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// The placeholder of the secret `name`.
-fn placeholder_of(name: &str) -> String {
+pub(crate) fn placeholder_of(name: &str) -> String {
     format!("{PLACEHOLDER}{name}}}}}")
 }
 
