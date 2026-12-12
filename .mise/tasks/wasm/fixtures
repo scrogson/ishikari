@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-#MISE description="Build ishikari-wasm's test module (tests/fixtures/testkit) into testkit-v1.wasm and testkit-v2.wasm"
+#MISE description="Build ishikari-wasm's test modules: tests/fixtures/testkit into testkit-v1.wasm and testkit-v2.wasm, and the worker tests/fixtures/fanout into fanout.wasm"
 #MISE dir="ishikari-wasm/tests/fixtures/testkit"
 set -e
-# rustup's toolchain: it has the wasm32-wasip2 target (`rustup target add wasm32-wasip2`).
+# rustup's toolchain: it has the wasm32-wasip2 and wasm32-wasip3 targets
+# (`rustup target add wasm32-wasip2 wasm32-wasip3`; wasm32-wasip3 needs Rust 1.100).
 toolchain="${WASM_TOOLCHAIN:-stable}"
 build() {
   cargo "+$toolchain" build --release --target wasm32-wasip2 "$@"
@@ -11,4 +12,7 @@ build
 cp target/wasm32-wasip2/release/testkit.wasm ../testkit-v1.wasm
 build --features v2
 cp target/wasm32-wasip2/release/testkit.wasm ../testkit-v2.wasm
+# The worker: the ishikari:jobs/worker world, on WASI 0.3
+(cd ../fanout && cargo "+$toolchain" build --release --target wasm32-wasip3)
+cp ../fanout/target/wasm32-wasip3/release/fanout.wasm ../fanout.wasm
 ls -l ../*.wasm

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A prototype of WebAssembly workers in `ishikari-wasm` (`jobs`, `docs/wasm-workers.md`): the
+  `ishikari:jobs@0.1.0` package (`wit-jobs/jobs.wit`) on WASI 0.3, whose `worker` world exports
+  `perform(job-info, args) -> result<outcome, string>` and enqueues jobs and workflows for the
+  host to insert with the run's outcome, and `WorkerHost`, which runs one in a fresh store
+  within its grants, its HTTP (`wasi:http` 0.3) through the allowed hosts and secrets' bound
+  hosts. `ishikari-wasm` now enables wasmtime's `component-model-async`.
+
+### Security
+
+- wasmtime and wasmtime-wasi 51.0.1 in `ishikari-wasm` (from 49.0.7, which has no fix), for
+  RUSTSEC-2026-0629 to -0648; `ishikari-wasm` now needs Rust 1.97. serde_json 1.0.157 in both
+  lockfiles, for RUSTSEC-2026-0649, -0650 and -0659.
+
 ## 0.7.0
 
 All five crates move to 0.7.0. Migration **v11**: cron entries kept in the database.
