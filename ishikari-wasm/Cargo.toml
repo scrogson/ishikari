@@ -3,7 +3,7 @@ name = "ishikari-wasm"
 version = "0.7.0"
 edition = "2021"
 # wasmtime's, which is why this crate isn't in the repository's workspace.
-rust-version = "1.96"
+rust-version = "1.97"
 description = "Node types for ishikari's workflow definitions uploaded as WebAssembly components or scripts"
 license = "MIT"
 repository = "https://github.com/scrogson/ishikari"
@@ -15,8 +15,8 @@ include = ["src", "wit", "wit-jobs", "js-runtime.wasm", "README.md"]
 ishikari = { version = "0.7.0", path = "../ishikari" }
 
 # The runtime: components, with WASI p2 for what guests' standard libraries import
-# 49.0.7: the fixes for RUSTSEC-2026-0566 to -0573 and -0587.
-wasmtime = { version = "49.0.7", default-features = false, features = [
+# 51.0.1: the fixes for RUSTSEC-2026-0566 to -0573, -0587 and -0629 to -0648.
+wasmtime = { version = "51.0.1", default-features = false, features = [
   "async",
   "component-model",
   "component-model-async",
@@ -25,9 +25,9 @@ wasmtime = { version = "49.0.7", default-features = false, features = [
   "runtime",
   "std",
 ] }
-wasmtime-wasi = { version = "49.0.7", default-features = false, features = ["p2", "p3"] }
+wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p2", "p3"] }
 # Workers' HTTP: `wasi:http/client@0.3.0`, sent by the host behind `jobs::Policy`
-wasmtime-wasi-http = { version = "49.0.7", default-features = false, features = [
+wasmtime-wasi-http = { version = "51.0.1", default-features = false, features = [
   "default-send-request",
   "p3",
 ] }

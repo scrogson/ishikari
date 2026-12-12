@@ -20,7 +20,7 @@ auth like the rest of the dashboard, and only exists when the host opts in.
   for a type that has no Rust handler; the admin (`AppState::with_node_modules`) asks it for the
   palette's catalog, the module list and uploads. ishikari doesn't depend on any runtime.
 - `ishikari-wasm`: `WasmModules`, the `NodeModules` of WebAssembly components. A separate crate
-  because wasmtime is large and needs a newer Rust (1.96) than the rest (1.83), and a workspace
+  because wasmtime is large and needs a newer Rust (1.97) than the rest (1.83), and a workspace
   of its own with its own lockfile: Cargo 1.83 can't even read the lockfile entries of
   wasmtime's dependencies (edition 2024).
 - Schema v08: `ishikari_node_modules`, every uploaded version of every module; v09 adds
