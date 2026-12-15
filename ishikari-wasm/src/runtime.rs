@@ -277,15 +277,13 @@ impl Runtime {
             Some(deadline) if Instant::now() >= deadline => Err(Trap::Interrupt.into()),
             _ => Ok(result),
         });
-        let mut logs = state.sandbox.logs;
+        let mut sandbox = state.sandbox;
         for (stream, output) in [("stdout", &stdout), ("stderr", &stderr)] {
             // Redacted whole, before it's split: a secret's value may be of several lines.
             let text = redact.text(&output.text());
-            logs.extend(
-                text.lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .map(|line| format!("{stream}: {line}")),
-            );
+            for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                sandbox.printed(stream, line);
+            }
         }
         let result = match result {
             Ok(result) => result,
@@ -300,8 +298,8 @@ impl Runtime {
         };
         Call {
             result,
-            logs,
-            secrets: state.sandbox.read,
+            logs: sandbox.logs,
+            secrets: sandbox.read,
         }
     }
 }

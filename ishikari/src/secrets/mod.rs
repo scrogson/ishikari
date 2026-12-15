@@ -114,7 +114,7 @@ pub enum SecretError {
     )]
     InvalidName(String),
     /// A host a secret can't be bound to.
-    #[error("{0:?} isn't a host (a name, name:port or *.domain)")]
+    #[error("{0:?} isn't a host (a name, name:port or *.domain, the domain of a name and more)")]
     InvalidHost(String),
     /// There's no secret of the name.
     #[error("no secret {0}")]
@@ -203,8 +203,8 @@ pub fn check_name(name: &str) -> Result<&str, SecretError> {
 }
 
 /// `hosts`, if a secret can be bound to them: trimmed, without blanks or repeats, in order, each
-/// a host, `host:port` or `*.domain` (no scheme, path, whitespace or comma), at most
-/// [`MAX_HOSTS`] of them.
+/// a host, `host:port` or `*.domain` (no scheme, path, whitespace or comma; the domain of a
+/// name and more, `*.example.com`, not `*.com`), at most [`MAX_HOSTS`] of them.
 pub fn check_hosts(hosts: &[String]) -> Result<Vec<String>, SecretError> {
     let mut checked: Vec<String> = Vec::new();
     for host in hosts {
@@ -214,7 +214,12 @@ pub fn check_hosts(hosts: &[String]) -> Result<Vec<String>, SecretError> {
         }
         let allowed =
             |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '*' | ':' | '_');
-        if host.len() > MAX_HOST_LENGTH || !host.chars().all(allowed) {
+        let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+        let wildcard = match name.strip_prefix("*.") {
+            Some(domain) => domain.contains('*') || !domain.trim_matches('.').contains('.'),
+            None => name.contains('*'),
+        };
+        if host.len() > MAX_HOST_LENGTH || !host.chars().all(allowed) || wildcard {
             return Err(SecretError::InvalidHost(host.to_string()));
         }
         checked.push(host.to_ascii_lowercase());
@@ -228,4 +233,34 @@ pub fn check_hosts(hosts: &[String]) -> Result<Vec<String>, SecretError> {
         )));
     }
     Ok(checked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_hosts;
+
+    fn check(hosts: &[&str]) -> Result<Vec<String>, String> {
+        let hosts: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
+        check_hosts(&hosts).map_err(|e| e.to_string())
+    }
+
+    /// A wildcard is a leading `*.` on a domain of a name and more: not a whole top-level
+    /// domain, nor a `*` anywhere else.
+    #[test]
+    fn a_wildcard_is_of_a_domain() {
+        assert_eq!(
+            check(&["*.Example.com", "*.co.uk:443"]).unwrap(),
+            ["*.co.uk:443", "*.example.com"]
+        );
+        for host in [
+            "*.com",
+            "*.com:443",
+            "*",
+            "*.",
+            "a*.example.com",
+            "*.*.example.com",
+        ] {
+            assert!(check(&[host]).is_err(), "{host}");
+        }
+    }
 }

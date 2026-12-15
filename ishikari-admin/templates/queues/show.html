@@ -36,7 +36,7 @@
             <h2 class="ik-card-title">Jobs</h2>
             <p class="ik-card-desc">Jobs in this queue, newest first</p>
         </div>
-        <form hx-get="{{ base_path }}/queues/{{ queue_name }}" hx-select="#queue-page" hx-target="#queue-page" hx-swap="outerHTML" hx-trigger="change" hx-push-url="true">
+        <form hx-get="{{ base_path }}/queues/{{ queue_name|urlencode_strict }}" hx-select="#queue-page" hx-target="#queue-page" hx-swap="outerHTML" hx-trigger="change" hx-push-url="true">
             <label class="flex items-center gap-2">
                 <span class="ik-label">State</span>
                 <select name="state" class="ik-select ik-input-sm w-48">

@@ -140,8 +140,8 @@ Each call gets a fresh instance. A module reaches only what its upload granted:
   your own), read before each call. It's never given a value: `host.secret` gives a
   placeholder, `{{secret:NAME}}`, which `host.fetch` replaces with the value in a request's
   headers, when the request is to one of the hosts the secret is bound to (kept with it:
-  `SecretStore::bind`). A placeholder in a request to another host, or in its URL or body,
-  fails the request, and what a bound host sends back has the value replaced by the
+  `SecretStore::bind`), over https. A placeholder in a request to another host, over plain
+  http to anything but a loopback address, or in its URL or body, fails the request, and what a bound host sends back has the value replaced by the
   placeholder. Values are redacted (`[redacted]`) from its output, error and logs too.
 - WASI without files, environment, arguments or sockets. stdout and stderr go to the node's
   logs, and the last lines of them to a failed node's error.

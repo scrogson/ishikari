@@ -45,7 +45,7 @@
             <tbody>
                 {% for queue in queues %}
                 <tr>
-                    <td><a class="ik-link ik-mono font-medium" href="{{ base_path }}/queues/{{ queue.name }}">{{ queue.name }}</a></td>
+                    <td><a class="ik-link ik-mono font-medium" href="{{ base_path }}/queues/{{ queue.name|urlencode_strict }}">{{ queue.name }}</a></td>
                     <td class="w-40 min-w-32">
                         <div class="ik-meter" role="img" aria-label="{{ queue.name }} jobs by state">
                             {% call segment("Available", queue.available, "ik-tone-primary") %}

@@ -29,7 +29,8 @@
 //! backend given to [`WasmModules::secrets`]), within its time and memory limits. It never reads
 //! a secret's value: `host.secret` gives it a placeholder, `{{secret:NAME}}`, which `host.fetch`
 //! replaces with the value in a request's headers, and only in a request to one of the hosts the
-//! secret is bound to ([`BoundSecret::hosts`]); sent anywhere else, the request fails. Values
+//! secret is bound to ([`BoundSecret::hosts`]), over https (plain http only to a loopback
+//! address); sent anywhere else, the request fails. Values
 //! are redacted from what its nodes return, fail with and log all the same. WASI is
 //! linked for guests' standard libraries, with no files, environment, arguments or sockets;
 //! stdout and stderr go to the node's logs with `host.log`.

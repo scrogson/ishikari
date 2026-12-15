@@ -241,6 +241,24 @@ async fn a_definition_saved_by_the_builder_round_trips() {
         json!("{{inputs.loud}}")
     );
 
+    // A definition that isn't there is not found; a name and version another has is a
+    // conflict, said in words, not the database's.
+    let (status, _) = send(
+        &app,
+        "PUT",
+        &format!("/api/definitions/{}", id + 1000),
+        &def,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let mut other = def.clone();
+    other["name"] = json!("other");
+    let (status, _) = send(&app, "POST", "/api/definitions", &other).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, error) = send(&app, "PUT", &format!("/api/definitions/{id}"), &other).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error, "Another definition named other has that version");
+
     // A cycle is refused, with a message the builder shows.
     def["nodes"]["hello"]["depends_on"] = json!(["shout"]);
     let (status, error) = send(&app, "PUT", &format!("/api/definitions/{id}"), &def).await;

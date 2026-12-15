@@ -57,8 +57,11 @@ struct Level {
     open: Open,
     /// The tokens counted since the last place nothing stays open across.
     tokens: usize,
-    /// The heads of statements whose body isn't a block.
+    /// The heads of statements whose body isn't a block, held until a statement ends with
+    /// nothing after it that goes on with them.
     held: usize,
+    /// Whether it's a `{` that opened a statement's body (a block, never an object).
+    body: bool,
 }
 
 /// What the last token was, which tells what a `/` after it is, and whether a line break after
@@ -186,6 +189,8 @@ struct Scan<'a> {
     after_for: bool,
     /// The last token ended a statement's head, so the next begins its body.
     body: bool,
+    /// The last token was a statement's `;` or its body's `}`.
+    ended: bool,
     /// The last token was a word beginning a body, which a `:` makes a label.
     label: bool,
 }
@@ -200,6 +205,7 @@ impl<'a> Scan<'a> {
                 open: Open::Script,
                 tokens: 0,
                 held: 0,
+                body: false,
             }],
             depth: 1,
             last: Last::Operator,
@@ -208,6 +214,7 @@ impl<'a> Scan<'a> {
             control: false,
             after_for: false,
             body: false,
+            ended: false,
             label: false,
         }
     }
@@ -221,7 +228,11 @@ impl<'a> Scan<'a> {
         while let Some(c) = self.space()? {
             let start = self.at;
             let label = std::mem::take(&mut self.label);
-            if std::mem::take(&mut self.body) {
+            if std::mem::take(&mut self.ended) {
+                self.let_go(start);
+            }
+            let body = std::mem::take(&mut self.body);
+            if body {
                 if c != '{' {
                     self.top().held += 1;
                     self.grow(1, start)?;
@@ -267,11 +278,13 @@ impl<'a> Scan<'a> {
                 '{' => {
                     self.at += 1;
                     self.push(Open::Brace, start)?;
+                    self.top().body = body;
                 }
                 ')' | ']' | '}' => self.close(c, start)?,
                 ';' => {
                     self.at += 1;
                     self.end_statement();
+                    self.ended = true;
                     self.last = Last::Operator;
                 }
                 ',' => {
@@ -426,7 +439,12 @@ impl<'a> Scan<'a> {
         after_for: bool,
         line_break: bool,
     ) -> Result<(), Refused> {
-        self.at = start + 1;
+        // Past the first char, which may be more than a byte (`π`).
+        self.at = start
+            + self.source[start..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
         while let Some(&b) = self.bytes.get(self.at) {
             match b {
                 b'\\' => return Err(("the script has an escape in a name".into(), self.at)),
@@ -633,6 +651,7 @@ impl<'a> Scan<'a> {
             open,
             tokens: 0,
             held: 0,
+            body: false,
         });
         self.last = Last::Operator;
         self.grow(1, at)
@@ -648,6 +667,23 @@ impl<'a> Scan<'a> {
     fn restart(&mut self) {
         let tokens = std::mem::take(&mut self.top().tokens);
         self.depth -= tokens;
+    }
+
+    /// After a statement's `;` or its body's `}`, at `at`: unless an `else` or a `while` goes on
+    /// with them, the statements held open on its level have ended. A line break or another `}`
+    /// may end an expression rather than a statement, so neither lets go.
+    fn let_go(&mut self, at: usize) {
+        let goes_on = ["else", "while"].iter().any(|word| {
+            self.bytes[at..].starts_with(word.as_bytes())
+                && !self
+                    .bytes
+                    .get(at + word.len())
+                    .is_some_and(|&b| is_word_char(b))
+        });
+        if !goes_on && matches!(self.top_open(), Open::Script | Open::Brace) {
+            let held = std::mem::take(&mut self.top().held);
+            self.depth -= held;
+        }
     }
 
     /// A statement's end, which ends the comparisons of its `<`s too.
@@ -672,7 +708,7 @@ impl<'a> Scan<'a> {
         if !matches {
             return Err(("the script's brackets don't match".into(), start));
         }
-        self.pop();
+        self.ended = self.pop().body;
         match open {
             Open::Paren { control: true } => {
                 self.last = Last::Operator;
@@ -719,6 +755,20 @@ mod tests {
             }
         "#;
         check(typescript).unwrap();
+    }
+
+    #[test]
+    fn names_that_start_with_a_char_past_ascii_pass() {
+        for source in [
+            "const π = Math.PI;",
+            "const 名 = 1; 名 + 1",
+            "x = a.π",
+            "x = ({ π: 1, 名前: 2 })",
+            "const 😀 = 1",
+            "\u{a0}const\u{2028}x\u{feff}= 1",
+        ] {
+            assert_eq!(check(source), Ok(()), "{source}");
+        }
     }
 
     #[test]
@@ -797,5 +847,55 @@ mod tests {
     fn where_it_is_refused_is_named() {
         let error = refused(&format!("const a = 1;\nconst b = {}1;", "(".repeat(5000)));
         assert!(error.contains("(script:2:"), "{error}");
+    }
+
+    #[test]
+    fn statements_one_after_another_nest_one_deep() {
+        let many = 3000;
+        for source in [
+            "if (a) x;\n".repeat(many),
+            format!("(function(){{{}}})()", "if(a)b=1;".repeat(many)),
+            "for (const k of a) x(k);\n".repeat(many),
+            "if (a) {} else if (b) {}\n".repeat(many),
+            "for (const k of a) if (k) {}\n".repeat(many),
+            "a: x;\n".repeat(many),
+            "while (a) { x() }\n".repeat(many),
+            format!(
+                "function f() {{ {} }}",
+                "if (a) return 1; else x();\n".repeat(many)
+            ),
+        ] {
+            // Stripped too: the count lets through only what swc parses.
+            crate::typescript::javascript(&source).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_statement_held_open_is_counted_across_what_ends_it() {
+        let deep = 100_000;
+        for source in [
+            // A line break may go on with the expression.
+            format!(
+                "{}x\n+ {}1{}",
+                "if(a) ".repeat(deep),
+                "(".repeat(deep),
+                ")".repeat(deep)
+            ),
+            // A } that isn't a body's may be an expression's.
+            "if(a) ".repeat(3000) + "x = {} + function(){ " + &"if(a) ".repeat(3000) + "x }",
+            // Only a statement's end lets go of what's held, never an else or a while after it.
+            format!(
+                "{}x;{}",
+                "if(a) ".repeat(1000),
+                " else if(a) if(a) x;".repeat(deep)
+            ),
+            format!(
+                "if(a) x;{}",
+                " else if(a) if(a) do {} while(b); else if(a) if(a) x;".repeat(deep)
+            ),
+        ] {
+            let error = refused(&source);
+            assert!(error.starts_with(&format!("the script nests more than {MAX_DEPTH} deep")));
+        }
     }
 }

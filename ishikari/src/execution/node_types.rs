@@ -240,9 +240,9 @@ impl NodeRunner for NodeTypes {
         let attempt = ctx.job();
         let node = Node {
             job,
+            claim: (attempt.id, attempt.claims),
             storage: self.storage(),
             retry_count: (attempt.attempt - 1).max(0),
-            last_attempt: attempt.attempt >= attempt.max_attempts,
         };
 
         let run = node
@@ -257,12 +257,12 @@ impl NodeRunner for NodeTypes {
             Ok(Some(handler)) => handler,
             Ok(None) => {
                 let error = format!("Unknown node type '{}'", job.node_type);
-                node.failed(&error, None, None, true).await?;
+                node.failed(&error, None, None).await?;
                 return Cancel::default().message(error).into();
             }
             Err(e) => {
                 let error = e.to_string();
-                node.failed(&error, None, None, node.last_attempt).await?;
+                node.failed(&error, None, None).await?;
                 return Err(error.into());
             }
         };
@@ -279,8 +279,9 @@ impl NodeRunner for NodeTypes {
             .as_deref()
             .and_then(|when| skip_reason(&interpolator, when))
         {
-            node.skipped(&reason).await?;
-            node.complete_run_if_finished(&run, &inputs).await;
+            if node.skipped(&reason).await? {
+                node.complete_run_if_finished(&run, &inputs).await;
+            }
             return Complete::default().message(reason).into();
         }
 
@@ -288,7 +289,7 @@ impl NodeRunner for NodeTypes {
             Ok(resolved) => resolved,
             Err(e) => {
                 let error = format!("Failed to resolve inputs: {e}");
-                node.failed(&error, None, None, node.last_attempt).await?;
+                node.failed(&error, None, None).await?;
                 return Err(error.into());
             }
         };
@@ -309,20 +310,19 @@ impl NodeRunner for NodeTypes {
 
         match result {
             Ok(output) => {
-                node.completed(&resolved, &output.to_json(), duration_ms)
-                    .await?;
-                node.complete_run_if_finished(&run, &inputs).await;
+                // A job that moved on while its node ran leaves the run to its new state.
+                if node
+                    .completed(&resolved, &output.to_json(), duration_ms)
+                    .await?
+                {
+                    node.complete_run_if_finished(&run, &inputs).await;
+                }
                 Complete::default().into()
             }
             Err(e) => {
                 let error = e.to_string();
-                node.failed(
-                    &error,
-                    Some(&resolved),
-                    Some(duration_ms),
-                    node.last_attempt,
-                )
-                .await?;
+                node.failed(&error, Some(&resolved), Some(duration_ms))
+                    .await?;
                 Err(Box::new(e))
             }
         }
@@ -372,9 +372,11 @@ impl NodeRunner for NodeTypes {
 /// A node of a run, being run.
 struct Node<'a> {
     job: &'a NodeJob,
+    /// Its job's id and the claim this run is on: what it records is dropped once the job has
+    /// moved on (cancelled, rescued or retried), as the job's outcome is.
+    claim: (i64, i64),
     storage: ExecutionStorage,
     retry_count: i32,
-    last_attempt: bool,
 }
 
 impl Node<'_> {
@@ -390,6 +392,7 @@ impl Node<'_> {
             skip_reason: None,
             retry_count: self.retry_count,
             duration_ms: None,
+            claim: Some(self.claim),
         }
     }
 
@@ -398,7 +401,7 @@ impl Node<'_> {
         inputs: &Value,
         output: &Value,
         duration_ms: i64,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         self.storage
             .record_node_execution(&NodeRecord {
                 inputs: Some(inputs),
@@ -409,7 +412,7 @@ impl Node<'_> {
             .await
     }
 
-    async fn skipped(&self, reason: &str) -> Result<(), sqlx::Error> {
+    async fn skipped(&self, reason: &str) -> Result<bool, sqlx::Error> {
         self.storage
             .record_node_execution(&NodeRecord {
                 skip_reason: Some(reason),
@@ -418,13 +421,14 @@ impl Node<'_> {
             .await
     }
 
-    /// Record the node failed, and when it won't run again, fail its run.
+    /// Record the node failed, unless its job has moved on. Its run is failed by the job's end
+    /// (`Postgres::fail_node_run`), in the transaction that discards or cancels it: failed
+    /// here, a run would stay failed though its job was given back and ran again.
     async fn failed(
         &self,
         error: &str,
         inputs: Option<&Value>,
         duration_ms: Option<i64>,
-        fail_run: bool,
     ) -> Result<(), sqlx::Error> {
         self.storage
             .record_node_execution(&NodeRecord {
@@ -434,12 +438,6 @@ impl Node<'_> {
                 ..self.record(NodeStatus::Failed)
             })
             .await?;
-        if fail_run {
-            let error = format!("Node '{}' failed: {}", self.job.node_id, error);
-            self.storage
-                .fail_workflow_run(self.job.workflow_run_id, &error)
-                .await?;
-        }
         Ok(())
     }
 

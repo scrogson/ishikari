@@ -4,7 +4,10 @@ mod common;
 
 use axum::http::{header, StatusCode};
 use common::{body, eventually, get, post_form, TestDb};
-use ishikari::execution::{NodeJob, NodeJobs, NodeRunner};
+use ishikari::execution::{
+    NodeContext, NodeData, NodeError, NodeHandler, NodeJob, NodeJobs, NodeRunner, NodeSpec,
+    NodeTypes,
+};
 use ishikari::prelude::*;
 use ishikari::{Engine, Postgres, Queue};
 use ishikari_admin::AppState;
@@ -35,7 +38,7 @@ nodes:
     type: uppercase
     depends_on: [hello]
     inputs:
-      text: "{{hello.outputs.message}}"
+      text: "{{nodes.hello.message}}"
 "#;
 
 fn location(res: &axum::response::Response) -> String {
@@ -259,6 +262,245 @@ async fn a_run_fails_with_its_workflow_and_runs_again_on_a_retry() {
         ("running".into(), "—".into()),
         "a retried node runs its workflow, and the run, again"
     );
+
+    db.drop().await;
+}
+
+/// Retrying a failed run's workflow on the dashboard runs the run again, as retrying its node
+/// does.
+#[tokio::test]
+async fn retrying_a_runs_workflow_runs_the_run_again() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.schema;
+    let app = ishikari_admin::app(AppState::with_schema(db.pool.clone(), s));
+    let definition = import(&app).await;
+    let workflow = run(&app, definition).await;
+
+    let engine = Engine::builder("test")
+        .stager_interval(Duration::from_millis(20))
+        .with_state(Arc::new(NodeJobs::new(FailHello)))
+        .with_queue(Queue::builder(NodeJob::QUEUE).interval(Duration::from_millis(20)))
+        .start(Postgres::new(db.pool.clone()).with_schema(s));
+    eventually("the run fails", Duration::from_secs(10), || async {
+        shown_run(&app, definition, workflow).await.0 == "failed"
+    })
+    .await;
+    engine.shutdown(Duration::from_secs(1)).await;
+
+    let res = common::post(app.clone(), format!("/workflows/{workflow}/retry")).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        shown_run(&app, definition, workflow).await,
+        ("running".into(), "—".into()),
+        "a retried workflow runs its run again"
+    );
+    let (error, outputs): (Option<String>, Option<Value>) = sqlx::query_as(sqlx::AssertSqlSafe(
+        format!("SELECT error, outputs FROM {s}.ishikari_workflow_runs WHERE workflow_id = $1"),
+    ))
+    .bind(workflow)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((error, outputs), (None, None));
+
+    let engine = Engine::builder("test")
+        .stager_interval(Duration::from_millis(20))
+        .with_state(Arc::new(NodeJobs::new(Nodes)))
+        .with_queue(Queue::builder(NodeJob::QUEUE).interval(Duration::from_millis(20)))
+        .start(Postgres::new(db.pool.clone()).with_schema(s));
+    eventually("the run completes", Duration::from_secs(10), || async {
+        shown_run(&app, definition, workflow).await.0 == "completed"
+    })
+    .await;
+    engine.shutdown(Duration::from_secs(1)).await;
+    let state: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT state FROM {s}.ishikari_workflows WHERE id = $1"
+    )))
+    .bind(workflow)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "completed", "with its workflow");
+
+    db.drop().await;
+}
+
+/// Retrying a failed run's workflow when none of its jobs is left to retry (the failed one was
+/// pruned) leaves the run failed: nothing would ever finish it.
+#[tokio::test]
+async fn retrying_a_runs_workflow_with_nothing_to_retry_leaves_it_failed() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.schema;
+    let app = ishikari_admin::app(AppState::with_schema(db.pool.clone(), s));
+    let definition = import(&app).await;
+    let workflow = run(&app, definition).await;
+
+    let engine = Engine::builder("test")
+        .stager_interval(Duration::from_millis(20))
+        .with_state(Arc::new(NodeJobs::new(FailHello)))
+        .with_queue(Queue::builder(NodeJob::QUEUE).interval(Duration::from_millis(20)))
+        .start(Postgres::new(db.pool.clone()).with_schema(s));
+    eventually("the run fails", Duration::from_secs(10), || async {
+        shown_run(&app, definition, workflow).await.0 == "failed"
+    })
+    .await;
+    engine.shutdown(Duration::from_secs(1)).await;
+    // Its failed job pruned: nothing is left to retry.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {s}.ishikari_jobs WHERE workflow_id = $1 \
+         AND state IN ('discarded', 'cancelled')"
+    )))
+    .bind(workflow)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let res = common::post(app.clone(), format!("/workflows/{workflow}/retry")).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        shown_run(&app, definition, workflow).await.0,
+        "failed",
+        "a run with nothing to run again stays failed"
+    );
+
+    db.drop().await;
+}
+
+/// Fails, as `echo`.
+struct FailingEcho;
+
+#[async_trait::async_trait]
+impl NodeHandler for FailingEcho {
+    async fn execute(&self, _: &NodeContext, _: &sqlx::PgPool) -> Result<NodeData, NodeError> {
+        Err(NodeError::ExecutionFailed("no greeting".into()))
+    }
+}
+
+/// Retrying a failed run's workflow whose failed node's job was pruned leaves the run failed,
+/// though a dependent of that node is left to run: the failed node would never run again, so
+/// nothing would finish the run.
+#[tokio::test]
+async fn retrying_a_run_whose_failed_node_was_pruned_leaves_it_failed() {
+    retry_a_run_failed_by_its_node(true, "failed").await;
+}
+
+/// Retrying a failed run's workflow, its nodes run by `NodeTypes` (which records them), runs
+/// the run again.
+#[tokio::test]
+async fn retrying_a_run_failed_by_its_node_types_runs_it_again() {
+    retry_a_run_failed_by_its_node(false, "running").await;
+}
+
+/// Fail a run through `NodeTypes`, prune its failed node's job if `prune`, retry its workflow,
+/// and expect the run `status`.
+async fn retry_a_run_failed_by_its_node(prune: bool, status: &str) {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.schema;
+    let app = ishikari_admin::app(AppState::with_schema(db.pool.clone(), s));
+    let definition = import(&app).await;
+    let workflow = run(&app, definition).await;
+
+    let types = NodeTypes::new(db.pool.clone())
+        .schema(s)
+        .register(NodeSpec::new("echo"), FailingEcho);
+    let engine = Engine::builder("test")
+        .stager_interval(Duration::from_millis(20))
+        .with_state(Arc::new(NodeJobs::new(types)))
+        .with_queue(Queue::builder(NodeJob::QUEUE).interval(Duration::from_millis(20)))
+        .start(Postgres::new(db.pool.clone()).with_schema(s));
+    eventually("the run fails", Duration::from_secs(10), || async {
+        shown_run(&app, definition, workflow).await.0 == "failed"
+    })
+    .await;
+    engine.shutdown(Duration::from_secs(1)).await;
+    // The failed node's job pruned, with what depends on it; its cancelled dependent kept.
+    if prune {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "WITH pruned AS (DELETE FROM {s}.ishikari_jobs WHERE workflow_id = $1 \
+             AND state = 'discarded' RETURNING id) \
+         DELETE FROM {s}.ishikari_job_dependencies \
+         WHERE job_id IN (SELECT id FROM pruned) OR depends_on_job_id IN (SELECT id FROM pruned)"
+        )))
+        .bind(workflow)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    let res = common::post(app.clone(), format!("/workflows/{workflow}/retry")).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(shown_run(&app, definition, workflow).await.0, status);
+
+    db.drop().await;
+}
+
+/// Cancelling a run's workflow on the dashboard fails the run with it, in its transaction: one
+/// running, and one its last node completed before its job's outcome was written. Retrying a
+/// node's job runs it again.
+#[tokio::test]
+async fn cancelling_a_runs_workflow_fails_the_run() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.schema;
+    let app = ishikari_admin::app(AppState::with_schema(db.pool.clone(), s));
+    let definition = import(&app).await;
+    let status = |run: i64| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(sqlx::AssertSqlSafe(format!(
+                "SELECT status, error FROM {s}.ishikari_workflow_runs WHERE workflow_id = $1"
+            )))
+            .bind(run)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    for completed in [false, true] {
+        let workflow = run(&app, definition).await;
+        if completed {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {s}.ishikari_workflow_runs SET status = 'completed', completed_at = now() \
+                 WHERE workflow_id = $1"
+            )))
+            .bind(workflow)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        let res = common::post(app.clone(), format!("/workflows/{workflow}/cancel")).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            status(workflow).await,
+            (
+                "failed".into(),
+                Some("Workflow cancelled from the admin".into())
+            ),
+            "completed: {completed}"
+        );
+
+        let hello: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM {s}.ishikari_jobs WHERE workflow_id = $1 \
+             AND meta->>'ishikari_step' = 'hello'"
+        )))
+        .bind(workflow)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(Postgres::new(db.pool.clone())
+            .with_schema(s)
+            .retry_job(hello)
+            .await
+            .unwrap());
+        assert_eq!(status(workflow).await, ("running".into(), None));
+    }
 
     db.drop().await;
 }

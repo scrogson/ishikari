@@ -33,7 +33,8 @@ interface host {
 
     /// A placeholder for the host's secret `name`, `{{secret:name}}`, if the module was granted
     /// it; never its value. `fetch` replaces it with the value in a request's headers, to the
-    /// hosts the secret is bound to, and fails a request carrying it anywhere else.
+    /// hosts the secret is bound to over https (plain http only to a loopback address), and
+    /// fails a request carrying it anywhere else.
     secret: func(name: string) -> result<string, string>;
 }
 

@@ -926,7 +926,7 @@
         });
         function renameKey(which, from, to, el) {
             if (from === to) return;
-            if (!ID_RE.test(to) || to in meta[which]) {
+            if (!ID_RE.test(to) || Object.hasOwn(meta[which], to)) {
                 flash(!ID_RE.test(to) ? "Names are letters, digits, _ and -, starting with a letter or _." : `There is already an ${which.slice(0, -1)} “${to}”.`);
                 el.value = from;
                 return;
@@ -955,7 +955,7 @@
             if (b.dataset.add === "input") {
                 record();
                 let name = "input", i = 2;
-                while (name in meta.inputs) name = "input_" + i++;
+                while (Object.hasOwn(meta.inputs, name)) name = "input_" + i++;
                 meta.inputs[name] = { type: "string", required: false };
                 renderPanel();
                 updateDirty();
@@ -966,7 +966,7 @@
             if (b.dataset.add === "output") {
                 record();
                 let name = "result", i = 2;
-                while (name in meta.outputs) name = "result_" + i++;
+                while (Object.hasOwn(meta.outputs, name)) name = "result_" + i++;
                 meta.outputs[name] = "";
                 renderPanel();
                 updateDirty();

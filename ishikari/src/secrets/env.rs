@@ -7,7 +7,8 @@ use super::{check_hosts, check_name, BoundSecret, Secret, SecretError, Secrets};
 /// or digit (so `a-b` and `a_b` are the same variable). Read-only.
 ///
 /// The hosts a module may send it to are `{prefix}STRIPE_API_KEY_HOSTS`, split by commas
-/// (`api.stripe.com`); without it, none.
+/// (`api.stripe.com`); without it, none. So no secret's variable ends in `_HOSTS`: a secret
+/// named so (`stripe/api-key-hosts`) is refused.
 #[derive(Debug, Clone)]
 pub struct EnvSecrets {
     prefix: String,
@@ -39,6 +40,17 @@ impl EnvSecrets {
         format!("{}{name}", self.prefix)
     }
 
+    /// The variable of the secret `name`, unless it's another secret's hosts.
+    fn secret_variable(&self, name: &str) -> Result<String, SecretError> {
+        let variable = self.variable(check_name(name)?);
+        if variable.ends_with("_HOSTS") {
+            return Err(SecretError::Backend(format!(
+                "{variable}, the secret {name}'s variable, is another secret's hosts"
+            )));
+        }
+        Ok(variable)
+    }
+
     fn var(variable: &str) -> Result<Option<String>, SecretError> {
         match std::env::var(variable) {
             Ok(value) => Ok(Some(value)),
@@ -53,7 +65,7 @@ impl EnvSecrets {
 #[async_trait::async_trait]
 impl Secrets for EnvSecrets {
     async fn get(&self, name: &str) -> Result<Option<Secret>, SecretError> {
-        let variable = self.variable(check_name(name)?);
+        let variable = self.secret_variable(name)?;
         Ok(Self::var(&variable)?.map(Secret::from))
     }
 
@@ -63,7 +75,7 @@ impl Secrets for EnvSecrets {
     ) -> Result<HashMap<String, BoundSecret>, SecretError> {
         let mut found = HashMap::new();
         for name in names {
-            let variable = self.variable(check_name(name)?);
+            let variable = self.secret_variable(name)?;
             let Some(value) = Self::var(&variable)? else {
                 continue;
             };
@@ -90,6 +102,24 @@ mod tests {
     #[should_panic(expected = "EnvSecrets needs a prefix")]
     fn an_empty_prefix_is_refused() {
         EnvSecrets::new("");
+    }
+
+    /// A secret whose variable is another's hosts (`api_hosts`, read as `api`'s) is refused,
+    /// where its value would have been read, and shown, as hosts.
+    #[tokio::test]
+    async fn a_secret_isnt_anothers_hosts() {
+        use super::Secrets;
+        std::env::set_var("ENV_TEST_HOSTS_API", "key");
+        std::env::set_var("ENV_TEST_HOSTS_API_HOSTS", "s3cr3t value");
+        let secrets = EnvSecrets::new("ENV_TEST_HOSTS_");
+        for name in ["api_hosts", "api-hosts", "api/HOSTS"] {
+            let error = secrets.get(name).await.unwrap_err().to_string();
+            assert!(error.contains("another secret's hosts"), "{name}: {error}");
+            let error = secrets.get_bound(&[name.into()]).await.unwrap_err();
+            assert!(!error.to_string().contains("s3cr3t"), "{name}: {error}");
+        }
+        let error = secrets.get_bound(&["api".into()]).await.unwrap_err();
+        assert!(error.to_string().contains("isn't a host"), "{error}");
     }
 
     #[test]

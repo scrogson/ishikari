@@ -134,3 +134,42 @@ async fn migrating_an_invalid_schema_is_refused() {
 
     db.finish().await;
 }
+
+/// Hosts starting at once each migrate the same new schema: one installs it, and the others
+/// find it installed rather than failing on what the first is creating.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosts_migrating_at_once_all_succeed() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let schema = format!("{}_together", db.schema);
+    let admin = db.plain_pool().await;
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+    let migrations: Vec<_> = (0..8)
+        .map(|_| {
+            let (admin, schema, start) = (admin.clone(), schema.clone(), start.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                ishikari::migrations::migrate(&admin, &schema).await
+            })
+        })
+        .collect();
+    let mut from = Vec::new();
+    for migration in migrations {
+        from.push(migration.await.unwrap().expect("each migration succeeds"));
+    }
+    from.sort();
+    assert_eq!(from[0], 0, "one installed it");
+    assert!(
+        from[1..]
+            .iter()
+            .all(|&v| v == ishikari::migrations::CURRENT_VERSION),
+        "the rest found it installed: {from:?}"
+    );
+
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    db.finish().await;
+}

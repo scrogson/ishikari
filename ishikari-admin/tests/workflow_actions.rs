@@ -5,7 +5,7 @@ mod common;
 use axum::http::StatusCode;
 use common::{eventually, post, TestDb};
 use ishikari::prelude::*;
-use ishikari::workflows::Pipeline;
+use ishikari::workflows::{Dag, Pipeline, Saga};
 use ishikari::{Engine, Postgres, Queue};
 use ishikari_admin::AppState;
 use std::time::Duration;
@@ -322,6 +322,313 @@ async fn cancelling_a_workflow_records_why_on_its_steps() {
     assert_eq!(errors[0]["kind"], "cancelled");
     assert_eq!(errors[0]["error"], "workflow cancelled from the admin");
     assert!(errors[0]["at"].is_string());
+
+    db.drop().await;
+}
+
+/// The workflow's jobs, in order: each one's state, `ishikari_step` meta, and the indexes (in
+/// the same order) of those it waits on.
+async fn jobs_of(db: &TestDb, wf: i64) -> Vec<(String, Option<String>, Vec<usize>)> {
+    let s = &db.schema;
+    let rows: Vec<(i64, String, Option<String>, Vec<i64>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT j.id, j.state::text, j.meta->>'ishikari_step', \
+                 coalesce(array_agg(d.depends_on_job_id ORDER BY d.depends_on_job_id) \
+                          FILTER (WHERE d.job_id IS NOT NULL), '{{}}') \
+             FROM {s}.ishikari_jobs j LEFT JOIN {s}.ishikari_job_dependencies d ON d.job_id = j.id \
+             WHERE j.workflow_id = $1 GROUP BY j.id ORDER BY j.id"
+        )))
+        .bind(wf)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    rows.into_iter()
+        .map(|(_, state, step, upstreams)| {
+            let at = |u: i64| ids.iter().position(|&id| id == u).unwrap();
+            (state, step, upstreams.into_iter().map(at).collect())
+        })
+        .collect()
+}
+
+/// Clone `wf` through the admin, returning the new workflow's id.
+async fn clone_of(db: &TestDb, wf: i64) -> i64 {
+    let app = ishikari_admin::app(AppState::with_schema(db.pool.clone(), &db.schema));
+    let res = post(app, format!("/workflows/{wf}/clone")).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let to = res.headers()["location"].to_str().unwrap();
+    to.rsplit('/').next().unwrap().parse().unwrap()
+}
+
+fn job(state: &str, step: &str, upstreams: &[usize]) -> (String, Option<String>, Vec<usize>) {
+    (state.into(), Some(step.into()), upstreams.to_vec())
+}
+
+/// A clone runs its workflow again from the start, whatever its steps had come to: a step with
+/// an upstream waits for it, and none is executing (with no node to run it).
+#[tokio::test]
+async fn a_clone_runs_its_steps_again_in_their_order() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.schema;
+    let wf = Dag::new("diamond")
+        .schema(s)
+        .add("a", Step)
+        .add_after("b", Step, ["a"])
+        .add_after("c", Step, ["a"])
+        .add_after("d", Step, ["b", "c"])
+        .run(&db.pool)
+        .await
+        .unwrap();
+    // a and b completed, c executing, d waiting.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {s}.ishikari_jobs SET state = (CASE meta->>'ishikari_step' \
+             WHEN 'c' THEN 'executing' WHEN 'd' THEN 'pending' ELSE 'completed' END)::{s}.ishikari_job_state, \
+             attempt = 1, attempted_at = now() \
+         WHERE workflow_id = $1"
+    )))
+    .bind(wf.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let cloned = clone_of(&db, wf.id).await;
+    assert_ne!(cloned, wf.id);
+    assert_eq!(
+        jobs_of(&db, cloned).await,
+        vec![
+            job("available", "a", &[]),
+            job("pending", "b", &[0]),
+            job("pending", "c", &[0]),
+            job("pending", "d", &[1, 2]),
+        ]
+    );
+    assert_eq!(workflow_state(&db, cloned).await, "running");
+
+    db.drop().await;
+}
+
+/// A cloned pipeline runs to the end, each step after the one before it.
+#[tokio::test]
+async fn a_cloned_pipeline_completes_in_order() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.schema;
+    let wf = Pipeline::new("three")
+        .schema(s)
+        .step(Step)
+        .step(Step)
+        .step(Step)
+        .run(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {s}.ishikari_jobs SET state = 'completed', completed_at = now() WHERE workflow_id = $1"
+    )))
+    .bind(wf.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let cloned = clone_of(&db, wf.id).await;
+
+    let engine = engine(&db);
+    eventually("the clone completes", Duration::from_secs(10), || async {
+        workflow_state(&db, cloned).await == "completed"
+    })
+    .await;
+    let ran: Vec<(
+        i64,
+        chrono::DateTime<chrono::Utc>,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, attempted_at, completed_at FROM {s}.ishikari_jobs \
+             WHERE workflow_id = $1 ORDER BY id"
+    )))
+    .bind(cloned)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(ran.len(), 3);
+    for pair in ran.windows(2) {
+        assert!(
+            pair[1].1 >= pair[0].2,
+            "a step started before its upstream completed"
+        );
+    }
+    engine.shutdown(Duration::from_secs(1)).await;
+
+    db.drop().await;
+}
+
+/// A cloned saga is a saga: its steps start over, and its compensations wait parked for a
+/// rollback.
+#[tokio::test]
+async fn a_cloned_saga_keeps_its_steps_and_compensations() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.schema;
+    let wf = Saga::new("trip")
+        .step(Step)
+        .compensate(Step)
+        .step(Step)
+        .no_compensate()
+        .schema(s)
+        .run(&db.pool)
+        .await
+        .unwrap();
+    let cloned = clone_of(&db, wf.id).await;
+
+    assert_eq!(
+        jobs_of(&db, cloned).await,
+        vec![
+            job("available", "1", &[]),
+            job("pending", "compensate-1", &[]),
+            job("pending", "2", &[0]),
+        ]
+    );
+    let steps: Vec<(i32, String, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT s.step_order, s.state, j.workflow_id = $1, \
+             coalesce(c.workflow_id = $1, s.compensation_job_id IS NULL) \
+         FROM {s}.ishikari_saga_steps s JOIN {s}.ishikari_jobs j ON j.id = s.job_id \
+         LEFT JOIN {s}.ishikari_jobs c ON c.id = s.compensation_job_id \
+         WHERE s.workflow_id = $1 ORDER BY s.step_order"
+    )))
+    .bind(cloned)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        steps,
+        vec![
+            (0, "pending".into(), true, true),
+            (1, "pending".into(), true, true)
+        ]
+    );
+
+    db.drop().await;
+}
+
+/// A definition's run isn't cloned: its nodes' jobs would write to the run they were made for.
+#[tokio::test]
+async fn a_definitions_run_is_not_cloned() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.schema;
+    let (wf, _) = workflow(&db, "completed", "completed").await;
+    let definition: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {s}.ishikari_workflow_definitions (name, nodes) VALUES ('d', '{{}}') \
+         RETURNING id"
+    )))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {s}.ishikari_workflow_runs (definition_id, definition_name, \
+             definition_version, workflow_id, inputs) VALUES ($1, 'd', 1, $2, '{{}}')"
+    )))
+    .bind(definition)
+    .bind(wf)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let app = ishikari_admin::app(AppState::with_schema(db.pool.clone(), s));
+    let res = post(app, format!("/workflows/{wf}/clone")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let workflows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {s}.ishikari_workflows"
+    )))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(workflows, 1, "nothing was cloned");
+
+    db.drop().await;
+}
+
+/// A saga some of whose jobs were pruned isn't cloned: its steps would run nothing.
+#[tokio::test]
+async fn a_saga_with_pruned_jobs_is_not_cloned() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.schema;
+    let wf = Saga::new("trip")
+        .step(Step)
+        .compensate(Step)
+        .step(Step)
+        .no_compensate()
+        .schema(s)
+        .run(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {s}.ishikari_jobs WHERE workflow_id = $1 AND meta->>'ishikari_step' = '1'"
+    )))
+    .bind(wf.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let app = ishikari_admin::app(AppState::with_schema(db.pool.clone(), s));
+    let res = post(app, format!("/workflows/{}/clone", wf.id)).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let workflows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {s}.ishikari_workflows"
+    )))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(workflows, 1, "nothing was cloned");
+
+    db.drop().await;
+}
+
+/// A clone doesn't keep the module version its original's jobs ran: it runs the version
+/// uploaded last, as a new job does.
+#[tokio::test]
+async fn a_clone_forgets_the_module_version_its_jobs_ran() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let s = &db.schema;
+    let (wf, _) = workflow(&db, "completed", "completed").await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {s}.ishikari_jobs SET meta = meta || '{{\"ishikari_module_version\": 3, \"k\": 1}}' \
+         WHERE workflow_id = $1"
+    )))
+    .bind(wf)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let (scalar, _) = workflow(&db, "completed", "completed").await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {s}.ishikari_jobs SET meta = '\"x\"' WHERE workflow_id = $1"
+    )))
+    .bind(scalar)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    clone_of(&db, scalar).await; // A meta that isn't an object is copied as it is.
+
+    let cloned = clone_of(&db, wf).await;
+    let metas: Vec<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT meta FROM {s}.ishikari_jobs WHERE workflow_id = $1"
+    )))
+    .bind(cloned)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert!(!metas.is_empty());
+    for meta in metas {
+        assert!(meta.get("ishikari_module_version").is_none(), "{meta}");
+        assert_eq!(meta["k"], 1, "the rest of its meta is kept");
+    }
 
     db.drop().await;
 }

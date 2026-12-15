@@ -710,8 +710,9 @@ impl Postgres {
     /// Give back jobs whose node stopped: executing for longer than `node_timeout` on a node
     /// that hasn't heartbeated within it (or isn't known), or claimed by a node that didn't
     /// record itself (an older ishikari) more than `unowned_after` ago. Each becomes retryable
-    /// with a "rescued" error, or discarded when it has no attempts left. Returns the rescued
-    /// jobs' ids with the node they were taken from.
+    /// with a "rescued" error, or discarded when it has no attempts left, failing the definition
+    /// run of a node's job discarded (even one its node completed before it stopped) in the same
+    /// transaction. Returns the rescued jobs' ids with the node they were taken from.
     pub(crate) async fn rescue(
         &self,
         node_timeout: std::time::Duration,
@@ -719,7 +720,8 @@ impl Postgres {
     ) -> Result<Vec<(i64, String)>, sqlx::Error> {
         let jobs = self.name("ishikari_jobs");
         let nodes = self.name("ishikari_nodes");
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.pool.begin().await?;
+        let rescued: Vec<(i64, String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"
             WITH lost AS (
                 SELECT j.id, coalesce(j.attempted_by[cardinality(j.attempted_by)], 'unknown') AS node
@@ -750,7 +752,7 @@ impl Postgres {
                     'error', 'rescued: node ' || lost.node || ' stopped heartbeating')
             FROM lost
             WHERE j.id = lost.id
-            RETURNING j.id, lost.node
+            RETURNING j.id, lost.node, j.state = 'discarded'
             "#,
             state = self.name("ishikari_job_state"),
             release = release(
@@ -760,8 +762,18 @@ impl Postgres {
         )))
         .bind(node_timeout.as_millis() as i64)
         .bind(unowned_after.as_millis() as i64)
-        .fetch_all(&*self.pool)
-        .await
+        .fetch_all(&mut *tx)
+        .await?;
+        for (id, _, discarded) in &rescued {
+            if *discarded {
+                self.fail_node_run(&mut tx, *id).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(rescued
+            .into_iter()
+            .map(|(id, node, _)| (id, node))
+            .collect())
     }
 }
 

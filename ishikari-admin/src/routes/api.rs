@@ -767,9 +767,7 @@ pub async fn update_definition(
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     // Update in database
-    let updated = update_definition_in_db(&state.pool, state.schema(), id, &def)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let updated = update_definition_in_db(&state.pool, state.schema(), id, &def).await?;
 
     Ok(Json(DefinitionDetailResponse::from(updated)))
 }
@@ -784,9 +782,7 @@ pub async fn create_definition(
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     // Save to database
-    let created = save_new_definition(&state.pool, state.schema(), &def)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let created = save_new_definition(&state.pool, state.schema(), &def).await?;
 
     Ok(Json(DefinitionDetailResponse::from(created)))
 }
@@ -920,24 +916,48 @@ async fn fetch_definition(
     }
 }
 
+/// The definition's nodes, inputs, outputs and metadata, as JSON.
+fn definition_json(def: &WorkflowDefinition) -> Result<(Value, Value, Value, Value), String> {
+    let json = |value: serde_json::Result<Value>| value.map_err(|e| format!("JSON error: {e}"));
+    Ok((
+        json(serde_json::to_value(&def.nodes))?,
+        json(serde_json::to_value(&def.inputs))?,
+        json(serde_json::to_value(&def.outputs))?,
+        json(serde_json::to_value(&def.metadata))?,
+    ))
+}
+
+/// Why saving `def` failed: a conflict when another definition has its name and version (two
+/// saved at once), else the database's failure, logged and not shown.
+fn saving(e: sqlx::Error, def: &WorkflowDefinition) -> (StatusCode, String) {
+    if let sqlx::Error::Database(db) = &e {
+        if db.is_unique_violation() {
+            return (
+                StatusCode::CONFLICT,
+                format!("Another definition named {} has that version", def.name),
+            );
+        }
+    }
+    tracing::error!(error = %e, "saving a definition failed");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Saving the definition failed".to_string(),
+    )
+}
+
 async fn update_definition_in_db(
     pool: &PgPool,
     schema: Option<&str>,
     id: i64,
     def: &WorkflowDefinition,
-) -> Result<DefinitionDetail, String> {
+) -> Result<DefinitionDetail, (StatusCode, String)> {
     let table = match schema {
         Some(s) => format!("{}.ishikari_workflow_definitions", s),
         None => "ishikari_workflow_definitions".to_string(),
     };
 
-    let nodes_json = serde_json::to_value(&def.nodes).map_err(|e| format!("JSON error: {}", e))?;
-    let inputs_json =
-        serde_json::to_value(&def.inputs).map_err(|e| format!("JSON error: {}", e))?;
-    let outputs_json =
-        serde_json::to_value(&def.outputs).map_err(|e| format!("JSON error: {}", e))?;
-    let metadata_json =
-        serde_json::to_value(&def.metadata).map_err(|e| format!("JSON error: {}", e))?;
+    let (nodes_json, inputs_json, outputs_json, metadata_json) =
+        definition_json(def).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let query = format!(
         r#"
@@ -968,9 +988,10 @@ async fn update_definition_in_db(
         .bind(&outputs_json)
         .bind(&metadata_json)
         .bind(id)
-        .fetch_one(pool)
+        .fetch_optional(pool)
         .await
-        .map_err(|e| format!("Database error: {}", e))?;
+        .map_err(|e| saving(e, def))?
+        .ok_or((StatusCode::NOT_FOUND, "Definition not found".to_string()))?;
 
     let inputs: HashMap<String, SchemaField> =
         serde_json::from_value(row.4.clone()).unwrap_or_default();
@@ -1011,7 +1032,7 @@ async fn save_new_definition(
     pool: &PgPool,
     schema: Option<&str>,
     def: &WorkflowDefinition,
-) -> Result<DefinitionDetail, String> {
+) -> Result<DefinitionDetail, (StatusCode, String)> {
     let table = match schema {
         Some(s) => format!("{}.ishikari_workflow_definitions", s),
         None => "ishikari_workflow_definitions".to_string(),
@@ -1025,15 +1046,10 @@ async fn save_new_definition(
     .bind(&def.name)
     .fetch_one(pool)
     .await
-    .map_err(|e| format!("Database error: {}", e))?;
+    .map_err(|e| saving(e, def))?;
 
-    let nodes_json = serde_json::to_value(&def.nodes).map_err(|e| format!("JSON error: {}", e))?;
-    let inputs_json =
-        serde_json::to_value(&def.inputs).map_err(|e| format!("JSON error: {}", e))?;
-    let outputs_json =
-        serde_json::to_value(&def.outputs).map_err(|e| format!("JSON error: {}", e))?;
-    let metadata_json =
-        serde_json::to_value(&def.metadata).map_err(|e| format!("JSON error: {}", e))?;
+    let (nodes_json, inputs_json, outputs_json, metadata_json) =
+        definition_json(def).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let query = format!(
         r#"
@@ -1065,7 +1081,7 @@ async fn save_new_definition(
         .bind(&metadata_json)
         .fetch_one(pool)
         .await
-        .map_err(|e| format!("Database error: {}", e))?;
+        .map_err(|e| saving(e, def))?;
 
     let inputs: HashMap<String, SchemaField> =
         serde_json::from_value(row.4.clone()).unwrap_or_default();
