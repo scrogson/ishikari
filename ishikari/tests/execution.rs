@@ -406,12 +406,40 @@ async fn finished(
         if status != "running" {
             return (status, outputs.unwrap_or(Value::Null), error);
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "timed out waiting for the run to finish"
-        );
+        if start.elapsed() >= Duration::from_secs(10) {
+            panic!(
+                "timed out waiting for the run to finish; its jobs and nodes:\n{}",
+                stuck(pool, schema, run).await
+            );
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A run's jobs and recorded nodes, for a test that timed out waiting on it.
+async fn stuck(pool: &PgPool, schema: Option<&str>, run: i64) -> String {
+    let jobs: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT format('job %s: %s, attempt %s, claims %s, by %s, errors %s, meta %s',
+                       j.id, j.state, j.attempt, j.claims, j.attempted_by, j.errors, j.meta)
+         FROM {jobs} j JOIN {runs} r ON r.workflow_id = j.workflow_id
+         WHERE r.id = $1 ORDER BY j.id",
+        jobs = table(schema, "ishikari_jobs"),
+        runs = table(schema, "ishikari_workflow_runs"),
+    )))
+    .bind(run)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| vec![format!("reading the jobs failed: {e}")]);
+    let nodes: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT format('node %s: %s, error %s', node_id, status, error)
+         FROM {} WHERE workflow_run_id = $1 ORDER BY node_id",
+        table(schema, "ishikari_node_executions"),
+    )))
+    .bind(run)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| vec![format!("reading the nodes failed: {e}")]);
+    [jobs, nodes].concat().join("\n")
 }
 
 /// A node's recorded execution: its status, inputs, output, error, skip reason and duration.
@@ -760,8 +788,10 @@ async fn a_node_failing_its_last_attempt_fails_the_run() {
     db.finish().await;
 }
 
-/// Its first call waits for the gate and then fails; every later call completes at once.
+/// Its first call says it has started, waits for the gate and then fails; every later call
+/// completes at once.
 struct FirstWaitsThenFails {
+    started: Arc<tokio::sync::Notify>,
     gate: Arc<tokio::sync::Notify>,
     calls: std::sync::atomic::AtomicUsize,
 }
@@ -770,6 +800,7 @@ struct FirstWaitsThenFails {
 impl NodeHandler for FirstWaitsThenFails {
     async fn execute(&self, _ctx: &NodeContext, _pool: &PgPool) -> Result<NodeData, NodeError> {
         if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.started.notify_one();
             self.gate.notified().await;
             return Err(NodeError::ExecutionFailed("too late".into()));
         }
@@ -784,6 +815,21 @@ struct Gated(Arc<tokio::sync::Notify>);
 impl NodeHandler for Gated {
     async fn execute(&self, _ctx: &NodeContext, _pool: &PgPool) -> Result<NodeData, NodeError> {
         self.0.notified().await;
+        Ok(NodeData::json(json!({ "ok": true })))
+    }
+}
+
+/// Says it has started, then waits for the gate and completes.
+struct Entered {
+    started: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl NodeHandler for Entered {
+    async fn execute(&self, _ctx: &NodeContext, _pool: &PgPool) -> Result<NodeData, NodeError> {
+        self.started.notify_one();
+        self.gate.notified().await;
         Ok(NodeData::json(json!({ "ok": true })))
     }
 }
@@ -859,17 +905,20 @@ async fn a_node_retried_while_it_runs_completes_its_run() {
         json!({}),
     )
     .await;
+    let started = Arc::new(tokio::sync::Notify::new());
     let gate = Arc::new(tokio::sync::Notify::new());
     let handler = FirstWaitsThenFails {
+        started: started.clone(),
         gate: gate.clone(),
         calls: Default::default(),
     };
     let types = NodeTypes::new(db.pool.clone()).register(NodeSpec::new("first"), handler);
     let engine = start_engine(Postgres::new(db.pool.clone()), types);
-    common::eventually("the node runs", Duration::from_secs(10), || async {
-        job_state(&db.pool).await == "executing"
-    })
-    .await;
+    // Retried only once its first call is in the handler: a retry before it got there could
+    // reach the handler first, and be the call that waits.
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("the node runs");
     let id: i64 = sqlx::query_scalar("SELECT id FROM ishikari_jobs")
         .fetch_one(&db.pool)
         .await
@@ -1037,16 +1086,22 @@ async fn a_node_returning_as_its_job_is_cancelled_stays_failed() {
     )
     .await;
     let gate = Arc::new(tokio::sync::Notify::new());
-    let types =
-        NodeTypes::new(db.pool.clone()).register(NodeSpec::new("gated"), Gated(gate.clone()));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let handler = Entered {
+        started: started.clone(),
+        gate: gate.clone(),
+    };
+    let types = NodeTypes::new(db.pool.clone()).register(NodeSpec::new("gated"), handler);
     let engine = Engine::builder("test")
         .stager_interval(Duration::from_millis(20))
         .with_state(Arc::new(NodeJobs::new(types)))
         .with_queue(Queue::builder(NodeJob::QUEUE).interval(Duration::from_millis(20)))
         .start(Postgres::new(db.pool.clone()));
-    while job_state(&db.pool).await != "executing" {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // The node is in its handler before the cancel starts, so it returns while the cancel is
+    // being written.
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("the node runs");
 
     // A cancel, as far as recording the node failed, not yet committed.
     let mut cancel = db.pool.begin().await.unwrap();
