@@ -3,7 +3,7 @@ name = "ishikari-wasm"
 version = "0.7.0"
 edition = "2021"
 # wasmtime's, which is why this crate isn't in the repository's workspace.
-rust-version = "1.96"
+rust-version = "1.97"
 description = "Node types for ishikari's workflow definitions uploaded as WebAssembly components or scripts"
 license = "MIT"
 repository = "https://github.com/scrogson/ishikari"
@@ -15,15 +15,16 @@ include = ["src", "wit", "js-runtime.wasm", "README.md"]
 ishikari = { version = "0.7.0", path = "../ishikari" }
 
 # The runtime: components, with WASI p2 for what guests' standard libraries import
-# 49.0.7: the fixes for RUSTSEC-2026-0566 to -0573 and -0587.
-wasmtime = { version = "49.0.7", default-features = false, features = [
+# 50.0.4: the fixes for RUSTSEC-2026-0633 to -0643 and -0646 to -0648, which no 49 release has
+# (and, before them, RUSTSEC-2026-0566 to -0573 and -0587).
+wasmtime = { version = "50.0.4", default-features = false, features = [
   "component-model",
   "cranelift",
   "parallel-compilation",
   "runtime",
   "std",
 ] }
-wasmtime-wasi = { version = "49.0.7", default-features = false, features = ["p2"] }
+wasmtime-wasi = { version = "50.0.4", default-features = false, features = ["p2"] }
 
 async-trait = "0.1"
 bytes = "1"

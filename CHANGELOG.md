@@ -17,6 +17,13 @@
 
 ### Fixed
 
+- ishikari-wasm requires wasmtime and wasmtime-wasi 50.0.4 (from 49.0.7), for RUSTSEC-2026-0633
+  to RUSTSEC-2026-0643 and RUSTSEC-2026-0646 to RUSTSEC-2026-0648, which no 49 release fixes:
+  among them guests able to segfault the host, overflow its stack or stall it, memory
+  corruption, and fuel use that doesn't bound execution time. With it, ishikari-wasm needs Rust
+  1.97 (from 1.96).
+- serde_json 1.0.157 in both lockfiles (from 1.0.154), for RUSTSEC-2026-0649, RUSTSEC-2026-0650
+  and RUSTSEC-2026-0659.
 - Cloning a workflow on the dashboard runs it again from the start, in one transaction: each
   step with an upstream waits for it (a finished pipeline's clone ran every step at once), no
   step is copied `executing` (where nothing would ever run or rescue it), and a saga's clone

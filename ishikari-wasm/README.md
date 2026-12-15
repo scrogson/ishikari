@@ -21,7 +21,7 @@ let engine = Engine::builder("definitions")
 ```
 
 Modules are kept in `ishikari_node_modules` (schema v08, and v09 for their secrets). Needs Rust
-1.96, wasmtime's.
+1.97, wasmtime's.
 
 ## A module
 

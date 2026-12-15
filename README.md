@@ -390,7 +390,7 @@ cargo test --workspace
 ```
 
 Without a database URL the database tests fail loudly; set `ISHIKARI_SKIP_DB_TESTS=1` to
-skip them. `ishikari-wasm` is a workspace of its own (wasmtime needs Rust 1.96):
+skip them. `ishikari-wasm` is a workspace of its own (wasmtime needs Rust 1.97):
 
 ```bash
 cargo test --manifest-path ishikari-wasm/Cargo.toml
