@@ -34,7 +34,7 @@ PostgreSQL 12 or later, and Rust 1.94 or later (sqlx 0.9).
 
 ```toml
 [dependencies]
-ishikari = "0.7"
+ishikari = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
