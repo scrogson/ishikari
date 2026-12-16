@@ -5,6 +5,7 @@ mod common;
 use common::{eventually, TestDb};
 use ishikari::prelude::*;
 use ishikari::{Engine, Postgres, Queue, Shutdown};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[ishikari::job]
@@ -16,6 +17,24 @@ struct Sleeps {
 impl Worker for Sleeps {
     async fn perform(&self, _ctx: Context) -> PerformResult {
         tokio::time::sleep(Duration::from_millis(self.millis)).await;
+        Complete::default().into()
+    }
+}
+
+/// Let `Gated` finish.
+static OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Runs until `OPEN` is set: a job a fixed sleep's length can't outlast its test's waits on a
+/// slow machine.
+#[ishikari::job]
+struct Gated;
+
+#[ishikari::worker]
+impl Worker for Gated {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        while !OPEN.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         Complete::default().into()
     }
 }
@@ -90,14 +109,18 @@ async fn shutdown_waits_for_running_jobs() {
     let Some(db) = TestDb::new().await else {
         return;
     };
-    let job = ishikari::insert(Sleeps { millis: 200 }, &db.pool)
-        .await
-        .unwrap();
+    let job = ishikari::insert(Gated, &db.pool).await.unwrap();
     let engine = engine(&db);
     started(&db, job.id).await;
     recorded(&db).await;
 
-    let report = engine.shutdown(Duration::from_secs(5)).await;
+    // The job ends only once shutdown has begun (its first poll tells the queues to stop), and
+    // the queue has had time to see it: one still claiming then counts the job as finished
+    // before it drains, not during.
+    let (report, ()) = tokio::join!(engine.shutdown(Duration::from_secs(5)), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        OPEN.store(true, Ordering::SeqCst);
+    });
     assert_eq!(
         report,
         Shutdown {
