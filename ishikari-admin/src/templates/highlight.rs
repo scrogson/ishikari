@@ -363,8 +363,8 @@ mod tests {
     fn expressions_in_strings_are_marked() {
         let html = json(r#"{"to": "{{inputs.email}} and {{ a.b }}", "n": "{{"}"#);
         assert_eq!(tokens(&html, "expr"), ["{{inputs.email}}", "{{ a.b }}"]);
-        let html = yaml("when: '{{check.outputs.ok}}'");
-        assert_eq!(tokens(&html, "expr"), ["{{check.outputs.ok}}"]);
+        let html = yaml("when: '{{nodes.check.ok}}'");
+        assert_eq!(tokens(&html, "expr"), ["{{nodes.check.ok}}"]);
     }
 
     const DEFINITION: &str = "\

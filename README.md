@@ -338,7 +338,8 @@ A node registered in Rust reads any of them, `ctx.secret("stripe/api-key").await
 never reads a value. It's given a placeholder for each secret it was granted on upload,
 `secret("stripe/api-key")` is `{{secret:stripe/api-key}}`, and the host puts the value in its
 place in a request's headers, only in a request to one of the hosts the secret is bound to
-(`api.stripe.com`); anywhere else, the request fails.
+(`api.stripe.com`), over https; anywhere else, the request fails. Plain http carries a secret
+only to a loopback address (`127.0.0.1`), and goes around any proxy.
 
 ```js
 const response = await fetch("https://api.stripe.com/v1/charges", {
@@ -389,7 +390,7 @@ cargo test --workspace
 ```
 
 Without a database URL the database tests fail loudly; set `ISHIKARI_SKIP_DB_TESTS=1` to
-skip them. `ishikari-wasm` is a workspace of its own (wasmtime needs Rust 1.96):
+skip them. `ishikari-wasm` is a workspace of its own (wasmtime needs Rust 1.97):
 
 ```bash
 cargo test --manifest-path ishikari-wasm/Cargo.toml

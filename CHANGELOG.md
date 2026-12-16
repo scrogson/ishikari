@@ -1,5 +1,70 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A module's request carries a secret only over https, or over plain http to a loopback
+  address a secret may be bound to (`127.0.0.1`), which it reaches around any proxy the
+  environment names.
+  0.6.0 through 0.7.0 sent a secret over plain http to any host it was bound to, and through the
+  environment's proxy, which could read it. A module that sends one over plain http to another
+  host now fails its request: use https.
+- `EnvSecrets` refuses a secret whose variable ends in `_HOSTS` (`{prefix}API_HOSTS` holds the
+  secret `api`'s hosts, so a secret named `api-hosts` read them as its value), and a secret's hosts
+  refuse a wildcard of a top-level domain (`*.com`, `*.co`): one is of a domain, `*.example.com`.
+  Hosts bound before are not checked again: bind them again to have them checked.
+
+### Fixed
+
+- ishikari-wasm requires wasmtime and wasmtime-wasi 50.0.4 (from 49.0.7), for RUSTSEC-2026-0633
+  to RUSTSEC-2026-0643 and RUSTSEC-2026-0646 to RUSTSEC-2026-0648, which no 49 release fixes:
+  among them guests able to segfault the host, overflow its stack or stall it, memory
+  corruption, and fuel use that doesn't bound execution time. With it, ishikari-wasm needs Rust
+  1.97 (from 1.96).
+- serde_json 1.0.157 in both lockfiles (from 1.0.154), for RUSTSEC-2026-0649, RUSTSEC-2026-0650
+  and RUSTSEC-2026-0659.
+- Cloning a workflow on the dashboard runs it again from the start, in one transaction: each
+  step with an upstream waits for it (a finished pipeline's clone ran every step at once), no
+  step is copied `executing` (where nothing would ever run or rescue it), and a saga's clone
+  keeps its steps and parked compensations. Its jobs keep their tags and meta, but not the
+  module version they ran: a clone runs the version uploaded last. A definition's run can't be
+  cloned (its nodes would write to the run they were made for): run its definition again. Nor
+  can a saga some of whose jobs were pruned.
+- A node whose job was cancelled, rescued or retried while it ran no longer records its late
+  result: what it records is fenced on its job's claim, as the job's outcome is, and waits for
+  a cancel or rescue of the job being written. A run failed
+  by its node's cancel stayed failed only until the node returned, and was then completed.
+  A run now ends as its node's job does: the job's end fails it (in the transaction that
+  discards or cancels the job) even after its node completed it, and a node's runner no longer
+  fails it, so a job given back after failing its last attempt runs its run again.
+  `ExecutionStorage::complete_workflow_run` and `fail_workflow_run` only change a run that is
+  running, and `cancel_workflow_run` works (it always failed, binding too few parameters).
+  Retrying a failed run's workflow on the dashboard runs the run again, as retrying its node
+  does (with the runs fenced so, it would otherwise have stayed failed), when the retry left
+  it a job to run and no failed node's job was pruned.
+- A script with a name that starts with a char past ASCII (`const π = 1`) is no longer refused
+  with "loading the module failed" (the nesting check panicked).
+- A script with many statements in one block whose bodies aren't blocks (`if (a) x;` 2,048
+  times, as a minified script has) is no longer refused as nesting more than 2,048 deep: a
+  statement's `;`, or its body's `}`, ends what it held open unless an `else` or a `while`
+  goes on with it. A line break doesn't (it may go on with an expression), so 2,048 such
+  statements in one block with no `;` (`if (a) return` on each line) are still refused.
+- A job rescued and discarded fails its definition run in the same transaction, even a run its
+  node completed, rather than leaving it to the resolver (whose sweep passed over a completed
+  run).
+- Cancelling a run's workflow on the dashboard fails the run, even one its node completed.
+- Hosts migrating one schema at once no longer fail on each other: `migrate` takes an advisory
+  lock and reads the installed version again under it.
+- What a module prints (stdout and stderr) counts toward its logs' caps, as its `host.log` lines
+  do; printed lines were kept past `MAX_LOG_LINES`.
+- The definitions API answers a `PUT` of a missing definition with 404 (it was 500), and a
+  name and version another definition has with 409, not 500 and the database's error.
+- The definition editor names an input or output `constructor` (or another of an object's own
+  names) like any other.
+- A queue whose name has a `/`, a space or a `%` opens from the queue list (its links weren't
+  encoded).
+
 ## 0.7.0
 
 All five crates move to 0.7.0. Migration **v11**: cron entries kept in the database.

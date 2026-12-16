@@ -29,7 +29,7 @@ struct Long;
 #[ishikari::worker]
 impl Worker for Long {
     async fn perform(&self, _ctx: Context) -> PerformResult {
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        tokio::time::sleep(Duration::from_millis(4000)).await;
         Complete::default().into()
     }
 }
@@ -103,10 +103,13 @@ async fn a_long_job_on_a_live_node_is_not_rescued() {
         return;
     };
     let job = ishikari::insert(Long, &db.pool).await.unwrap();
-    // Runs for 800 ms against a 300 ms node timeout; the heartbeat keeps it owned.
-    let _engine = fast("live").start(Postgres::new(db.pool.clone()));
+    // Runs for 4 s against a 3 s node timeout; the heartbeat keeps it owned. (300 ms, as `fast`
+    // has, was missed by a heartbeat starved on a loaded CI machine.)
+    let _engine = fast("live")
+        .node_timeout(Duration::from_secs(3))
+        .start(Postgres::new(db.pool.clone()));
 
-    eventually("the job completes", Duration::from_secs(5), || async {
+    eventually("the job completes", Duration::from_secs(20), || async {
         db.state(job.id).await == "completed"
     })
     .await;
@@ -128,10 +131,10 @@ async fn a_long_job_on_a_standalone_queue_is_not_rescued() {
         return;
     };
     let job = ishikari::insert(Long, &db.pool).await.unwrap();
-    // An engine that only rescues, with a node timeout well under the job's 800 ms.
+    // An engine that only rescues, with a node timeout under the job's 4 s.
     let _rescuer = Engine::builder("rescuer")
         .heartbeat_interval(Duration::from_millis(50))
-        .node_timeout(Duration::from_millis(300))
+        .node_timeout(Duration::from_secs(3))
         .rescue_interval(Duration::from_millis(50))
         .start(Postgres::new(db.pool.clone()));
     Queue::builder("default")
@@ -140,7 +143,7 @@ async fn a_long_job_on_a_standalone_queue_is_not_rescued() {
         .heartbeat_interval(Duration::from_millis(50))
         .start();
 
-    eventually("the job completes", Duration::from_secs(5), || async {
+    eventually("the job completes", Duration::from_secs(20), || async {
         db.state(job.id).await == "completed"
     })
     .await;

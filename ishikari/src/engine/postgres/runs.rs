@@ -1,12 +1,15 @@
 //! Definition runs, in the transaction that ends a node's job.
 //!
 //! Each node of a definition's run is a [`NodeJob`], whose runner records the node's execution
-//! and finishes the run, failing it when the node fails its last attempt. A node's job can also
-//! end where its runner doesn't see it: timed out, panicking, cancelled, or rescued from a
-//! stopped node and discarded. Its end records the node failed, with the job's error, and fails
-//! the run while it is still running. A failure the runner recorded for the same attempt is
-//! kept, so the two never disagree. The resolver's sweep does the same for a job that ended
-//! without it (one rescued and discarded). Retrying the job runs its failed run again.
+//! and completes the run when its last node does. The run fails with its node's job: when the
+//! job is discarded or cancelled, by its runner's failure or where its runner doesn't see it
+//! (timed out, panicking, cancelled, or rescued from a stopped node and discarded). Its end
+//! records the node failed, with the job's error, and fails the run, while it is running or
+//! once its node completed it (the job cancelled before its outcome was written). The runner
+//! never fails the run itself, so a job given back runs it again. A failure the runner recorded
+//! for the same attempt is kept, so the two never disagree. The rescue does the same for a job
+//! it discards, and the resolver's sweep for a running run's job that ended without it (one
+//! ended by an older ishikari). Retrying the job runs its failed run again.
 
 use super::Postgres;
 use crate::execution::NodeJob;
@@ -16,7 +19,8 @@ impl Postgres {
     /// After the job `id` was discarded or cancelled: when it runs a node of a definition's run,
     /// record the node failed with the job's error from its last attempt (or the state it
     /// ended in), unless the runner recorded that attempt failing, and fail the run if it is
-    /// still running. Does nothing for any other job.
+    /// running, or completed by the node before its job's end (cancelled after it completed the
+    /// run, say): the run ends as the job does. Does nothing for any other job.
     pub(crate) async fn fail_node_run(
         &self,
         tx: &mut PgConnection,
@@ -72,9 +76,10 @@ impl Postgres {
             UPDATE {runs} r
             SET status = 'failed',
                 error = format('Node ''%s'' failed: %s', dead.node, dead.error),
+                outputs = NULL,
                 completed_at = now()
             FROM dead
-            WHERE r.id = dead.run AND r.status = 'running'
+            WHERE r.id = dead.run AND r.status IN ('running', 'completed')
             "#
         )))
         .bind(id)
@@ -85,7 +90,7 @@ impl Postgres {
     }
 
     /// Fail a run for the node's job `id` in a transaction of its own; the resolver's sweep,
-    /// for a job that ended without its end doing it (one rescued and discarded).
+    /// for a job that ended without its end doing it (one ended by an older ishikari).
     pub(crate) async fn sweep_node_run(&self, id: i64) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         self.fail_node_run(&mut tx, id).await?;

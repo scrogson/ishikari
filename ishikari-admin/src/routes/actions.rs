@@ -81,26 +81,21 @@ pub async fn retry_workflow(
     )))
 }
 
-/// Clone a workflow (create a new one with same jobs).
+/// Clone a workflow: a new one with the same jobs, run again from the start.
 pub async fn clone_workflow(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Redirect, Response> {
-    let schema = state.schema();
-
-    // Get original workflow
-    let workflow = get_workflow_full(&state.pool, schema, id).await;
-    if workflow.is_none() {
-        return Err((axum::http::StatusCode::NOT_FOUND, "Workflow not found").into_response());
-    }
-
-    let (name, metadata) = workflow.unwrap();
-
-    // Create new workflow
-    let new_workflow_id = match create_workflow(&state.pool, schema, &name, &metadata).await {
-        Ok(id) => id,
+    let cloned = match clone(&state.pool, state.schema(), id).await {
+        Ok(Cloned::New(cloned)) => cloned,
+        Ok(Cloned::NotFound) => {
+            return Err((axum::http::StatusCode::NOT_FOUND, "Workflow not found").into_response())
+        }
+        Ok(Cloned::Refused(why)) => {
+            return Err((axum::http::StatusCode::BAD_REQUEST, why).into_response())
+        }
         Err(e) => {
-            error!(workflow_id = id, error = %e, "failed to create cloned workflow");
+            error!(workflow_id = id, error = %e, "failed to clone workflow");
             return Err((
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to clone workflow",
@@ -109,29 +104,14 @@ pub async fn clone_workflow(
         }
     };
 
-    // Clone jobs
-    if let Err(e) = clone_workflow_jobs(&state.pool, schema, id, new_workflow_id).await {
-        error!(
-            workflow_id = id,
-            new_workflow_id = new_workflow_id,
-            error = %e,
-            "failed to clone workflow jobs"
-        );
-        return Err((
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to clone workflow jobs",
-        )
-            .into_response());
-    }
-
     info!(
         original_workflow_id = id,
-        new_workflow_id = new_workflow_id,
+        new_workflow_id = cloned,
         "workflow cloned"
     );
     Ok(Redirect::to(&format!(
         "{}/workflows/{}",
-        state.base_path, new_workflow_id
+        state.base_path, cloned
     )))
 }
 
@@ -202,25 +182,6 @@ fn job_page(state: &AppState, id: i64, changed: bool, action: &str) -> Redirect 
 
 // Helper functions
 
-async fn get_workflow_full(
-    pool: &PgPool,
-    schema: Option<&str>,
-    id: i64,
-) -> Option<(String, serde_json::Value)> {
-    let table = match schema {
-        Some(s) => format!("{}.ishikari_workflows", s),
-        None => "ishikari_workflows".to_string(),
-    };
-
-    let query = format!("SELECT name, metadata FROM {} WHERE id = $1", table);
-    sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-}
-
 /// What became of a workflow action.
 enum Outcome {
     Done,
@@ -245,6 +206,7 @@ async fn cancel(pool: &PgPool, schema: Option<&str>, id: i64) -> Result<Outcome,
         }
         Some(_) => {
             set_workflow_state(&mut tx, schema, id, "cancelled").await?;
+            fail_run(&mut tx, schema, id).await?;
             Outcome::Done
         }
     };
@@ -269,6 +231,7 @@ async fn retry(pool: &PgPool, schema: Option<&str>, id: i64) -> Result<Outcome, 
         None => Outcome::NotFound,
         Some(state) if state == "failed" => {
             set_workflow_state(&mut tx, schema, id, "running").await?;
+            revive_run(&mut tx, schema, id).await?;
             Outcome::Done
         }
         Some(state) if state == "running" => Outcome::Done,
@@ -278,6 +241,52 @@ async fn retry(pool: &PgPool, schema: Option<&str>, id: i64) -> Result<Outcome, 
         tx.commit().await?;
     }
     Ok(outcome)
+}
+
+/// The definition run of the workflow `id`, cancelled: failed, as its node's job's end would
+/// fail it (and a node retried runs it again), whether it's running or its last node completed
+/// it before that node's job's outcome was written.
+async fn fail_run(tx: &mut PgConnection, schema: Option<&str>, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {} SET status = 'failed', error = 'Workflow cancelled from the admin', \
+             outputs = NULL, completed_at = now() \
+         WHERE workflow_id = $1 AND status IN ('running', 'completed')",
+        qualified(schema, "ishikari_workflow_runs")
+    )))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// The failed definition run of the workflow `id`, running again when the retry left it a job
+/// to run and each node that failed still has its job: its retried nodes complete it (or fail
+/// it again), as when a node's job is retried. Otherwise (a failed node's job pruned) nothing
+/// would ever finish it, so it stays failed.
+async fn revive_run(
+    tx: &mut PgConnection,
+    schema: Option<&str>,
+    id: i64,
+) -> Result<(), sqlx::Error> {
+    let (runs, jobs, nodes) = (
+        qualified(schema, "ishikari_workflow_runs"),
+        qualified(schema, "ishikari_jobs"),
+        qualified(schema, "ishikari_node_executions"),
+    );
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {runs} r SET status = 'running', error = NULL, outputs = NULL, completed_at = NULL \
+         WHERE r.workflow_id = $1 AND r.status = 'failed' \
+           AND EXISTS (SELECT 1 FROM {jobs} WHERE workflow_id = $1 \
+                       AND state IN ('available', 'pending', 'scheduled', 'retryable')) \
+           AND NOT EXISTS (SELECT 1 FROM {nodes} n WHERE n.workflow_run_id = r.id \
+                           AND n.status = 'failed' \
+                           AND NOT EXISTS (SELECT 1 FROM {jobs} j WHERE j.workflow_id = $1 \
+                                           AND j.args->>'node_id' = n.node_id))"
+    )))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 async fn is_saga(pool: &PgPool, schema: Option<&str>, id: i64) -> Result<bool, sqlx::Error> {
@@ -549,114 +558,141 @@ async fn retry_workflow_jobs(
     Ok(())
 }
 
-async fn create_workflow(
-    pool: &PgPool,
-    schema: Option<&str>,
-    name: &str,
-    metadata: &serde_json::Value,
-) -> Result<i64, sqlx::Error> {
-    let table = match schema {
-        Some(s) => format!("{}.ishikari_workflows", s),
-        None => "ishikari_workflows".to_string(),
-    };
-
-    let query = format!(
-        r#"
-        INSERT INTO {} (name, state, metadata)
-        VALUES ($1, 'running', $2)
-        RETURNING id
-        "#,
-        table
-    );
-
-    let (id,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
-        .bind(name)
-        .bind(metadata)
-        .fetch_one(pool)
-        .await?;
-
-    Ok(id)
+/// What became of a clone.
+enum Cloned {
+    /// The new workflow's id.
+    New(i64),
+    NotFound,
+    /// Why the workflow can't be cloned.
+    Refused(&'static str),
 }
 
-async fn clone_workflow_jobs(
-    pool: &PgPool,
-    schema: Option<&str>,
-    original_id: i64,
-    new_id: i64,
-) -> Result<(), sqlx::Error> {
-    let jobs_table = match schema {
-        Some(s) => format!("{}.ishikari_jobs", s),
-        None => "ishikari_jobs".to_string(),
-    };
-    let deps_table = match schema {
-        Some(s) => format!("{}.ishikari_job_dependencies", s),
-        None => "ishikari_job_dependencies".to_string(),
-    };
-
-    // First, clone all jobs and create a mapping of old to new IDs
-    let clone_jobs_query = format!(
-        r#"
-        WITH cloned AS (
-            INSERT INTO {} (queue, worker, args, max_attempts, priority, workflow_id, state)
-            SELECT queue, worker, args, max_attempts, priority, $2,
-                   CASE WHEN state = 'completed' THEN 'available' ELSE state END
-            FROM {}
-            WHERE workflow_id = $1
-            ORDER BY id
-            RETURNING id
-        ),
-        original_ids AS (
-            SELECT id, row_number() OVER (ORDER BY id) as rn
-            FROM {}
-            WHERE workflow_id = $1
-        ),
-        new_ids AS (
-            SELECT id, row_number() OVER (ORDER BY id) as rn
-            FROM cloned
-        )
-        SELECT o.id as old_id, n.id as new_id
-        FROM original_ids o
-        JOIN new_ids n ON o.rn = n.rn
-        "#,
-        jobs_table, jobs_table, jobs_table
+/// Clone the workflow `id` in one transaction, so no queue claims a step before what it waits
+/// on is in: its jobs (queue, worker, args, attempts, priority, tags and meta) start over, those
+/// with an upstream waiting in `pending` on the clones of their upstreams; a saga's steps start
+/// over too, with their compensations parked until a rollback releases them. A definition's run
+/// isn't cloned: its nodes' jobs write to the run they were inserted for.
+async fn clone(pool: &PgPool, schema: Option<&str>, id: i64) -> Result<Cloned, sqlx::Error> {
+    let (workflows, jobs, deps, steps, runs) = (
+        qualified(schema, "ishikari_workflows"),
+        qualified(schema, "ishikari_jobs"),
+        qualified(schema, "ishikari_job_dependencies"),
+        qualified(schema, "ishikari_saga_steps"),
+        qualified(schema, "ishikari_workflow_runs"),
     );
+    let state = qualified(schema, "ishikari_job_state");
+    let mut tx = pool.begin().await?;
 
-    let id_mapping: Vec<(i64, i64)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(clone_jobs_query.as_str()))
-            .bind(original_id)
-            .bind(new_id)
-            .fetch_all(pool)
-            .await?;
-
-    // Clone dependencies using the mapping
-    for (old_job_id, new_job_id) in &id_mapping {
-        let get_deps = format!(
-            "SELECT depends_on_job_id FROM {} WHERE job_id = $1",
-            deps_table
-        );
-
-        let deps: Vec<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(get_deps.as_str()))
-            .bind(old_job_id)
-            .fetch_all(pool)
-            .await?;
-
-        for (old_dep_id,) in deps {
-            // Find the new ID for this dependency
-            if let Some((_, new_dep_id)) = id_mapping.iter().find(|(o, _)| *o == old_dep_id) {
-                let insert_dep = format!(
-                    "INSERT INTO {} (job_id, depends_on_job_id, state) VALUES ($1, $2, 'pending')",
-                    deps_table
-                );
-                sqlx::query(sqlx::AssertSqlSafe(insert_dep.as_str()))
-                    .bind(new_job_id)
-                    .bind(new_dep_id)
-                    .execute(pool)
-                    .await?;
-            }
-        }
+    let found: Option<(String, serde_json::Value, bool)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT name, metadata, EXISTS (SELECT 1 FROM {runs} r WHERE r.workflow_id = w.id) \
+             FROM {workflows} w WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some((name, metadata, is_run)) = found else {
+        return Ok(Cloned::NotFound);
+    };
+    if is_run {
+        return Ok(Cloned::Refused(
+            "A definition's run can't be cloned; run its definition again",
+        ));
     }
+    // A saga some of whose jobs were pruned would clone with steps that run nothing.
+    let pruned: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM {steps} s WHERE s.workflow_id = $1 AND ( \
+           (s.job_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {jobs} WHERE id = s.job_id)) \
+           OR (s.compensation_job_id IS NOT NULL \
+               AND NOT EXISTS (SELECT 1 FROM {jobs} WHERE id = s.compensation_job_id))))"
+    )))
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if pruned {
+        return Ok(Cloned::Refused(
+            "Some of this saga's jobs were pruned, so it can't be cloned",
+        ));
+    }
+    let cloned: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {workflows} (name, state, metadata) VALUES ($1, 'running', $2) RETURNING id"
+    )))
+    .bind(&name)
+    .bind(&metadata)
+    .fetch_one(&mut *tx)
+    .await?;
 
-    Ok(())
+    // Each job, whether it waits: on an upstream in the workflow, or as a parked compensation.
+    let originals: Vec<(i64, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        r#"
+        SELECT j.id,
+               EXISTS (SELECT 1 FROM {deps} d JOIN {jobs} u ON u.id = d.depends_on_job_id
+                       WHERE d.job_id = j.id AND u.workflow_id = $1)
+               OR EXISTS (SELECT 1 FROM {steps} s
+                          WHERE s.workflow_id = $1 AND s.compensation_job_id = j.id)
+        FROM {jobs} j WHERE j.workflow_id = $1 ORDER BY j.id
+        "#
+    )))
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut clones = std::collections::HashMap::with_capacity(originals.len());
+    for (original, waits) in originals {
+        let new: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            r#"
+            INSERT INTO {jobs} (queue, worker, args, max_attempts, priority, tags, meta,
+                                workflow_id, state)
+            SELECT queue, worker, args, max_attempts, priority, tags,
+                   CASE WHEN jsonb_typeof(meta) = 'object'
+                        THEN meta - 'ishikari_module_version' ELSE meta END, $2,
+                   CASE WHEN $3 THEN 'pending' ELSE 'available' END::{state}
+            FROM {jobs} WHERE id = $1
+            RETURNING id
+            "#
+        )))
+        .bind(original)
+        .bind(cloned)
+        .bind(waits)
+        .fetch_one(&mut *tx)
+        .await?;
+        clones.insert(original, new);
+    }
+    let (originals, news): (Vec<i64>, Vec<i64>) = clones.into_iter().unzip();
+
+    // What each waits on, between the clones.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"
+        WITH map(old, new) AS (SELECT * FROM unnest($1::bigint[], $2::bigint[]))
+        INSERT INTO {deps} (job_id, depends_on_job_id, state)
+        SELECT j.new, u.new, 'pending'
+        FROM {deps} d JOIN map j ON j.old = d.job_id JOIN map u ON u.old = d.depends_on_job_id
+        "#
+    )))
+    .bind(&originals)
+    .bind(&news)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"
+        WITH map(old, new) AS (SELECT * FROM unnest($1::bigint[], $2::bigint[]))
+        INSERT INTO {steps} (workflow_id, job_id, compensation_job_id, step_order, state)
+        SELECT $3, j.new, c.new, s.step_order, 'pending'
+        FROM {steps} s
+        LEFT JOIN map j ON j.old = s.job_id
+        LEFT JOIN map c ON c.old = s.compensation_job_id
+        WHERE s.workflow_id = $4
+        ORDER BY s.step_order
+        "#
+    )))
+    .bind(&originals)
+    .bind(&news)
+    .bind(cloned)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(Cloned::New(cloned))
 }
 
 /// `schema.name`, or `name` when no schema is set.

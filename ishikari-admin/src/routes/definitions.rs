@@ -1161,7 +1161,7 @@ nodes:
   second:
     type: uppercase
     depends_on: [first]
-    when: "{{first.outputs.ok}}"
+    when: "{{nodes.first.ok}}"
 "#;
 
     #[test]
@@ -1209,7 +1209,7 @@ nodes:
                         "type": "uppercase",
                         "depends_on": ["first"],
                         "inputs": {},
-                        "when": "{{first.outputs.ok}}",
+                        "when": "{{nodes.first.ok}}",
                         "timeout_seconds": null,
                         "max_retries": null,
                     },
@@ -1246,7 +1246,7 @@ nodes:
     timeout_seconds: 5
     max_retries: 0
 outputs:
-  greeting: '{{hello.outputs.body}}'
+  greeting: '{{nodes.hello.body}}'
 metadata:
   tags:
   - yes

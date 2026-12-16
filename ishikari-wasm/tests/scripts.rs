@@ -226,6 +226,28 @@ async fn a_script_may_be_typescript() {
     db.finish().await;
 }
 
+/// A script's names may start with a char past ASCII, as JavaScript's may.
+#[tokio::test]
+async fn a_scripts_names_may_be_past_ascii() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let modules = WasmModules::new(db.pool.clone());
+    modules
+        .upload(upload(
+            &running("const π = 3; const 名 = { π }; return { r: 名.π * inputs.n };"),
+            ModuleGrants::default(),
+        ))
+        .await
+        .unwrap();
+    let out = common::run(&modules, &db.pool, SCRIPT, json!({ "n": 2 }))
+        .await
+        .unwrap();
+    assert_eq!(out, json!({ "r": 6 }));
+
+    db.finish().await;
+}
+
 /// What a script throws, or the promise it returns rejects with, fails its node, with what it
 /// logged.
 #[tokio::test]

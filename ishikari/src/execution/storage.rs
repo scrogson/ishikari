@@ -113,7 +113,8 @@ impl ExecutionStorage {
         Ok(())
     }
 
-    /// Complete a workflow run successfully.
+    /// Complete a workflow run successfully, while it is running: a run that failed or was
+    /// cancelled stays so.
     pub async fn complete_workflow_run(
         &self,
         workflow_run_id: i64,
@@ -123,7 +124,7 @@ impl ExecutionStorage {
             r#"
             UPDATE {}
             SET status = 'completed', outputs = $1, completed_at = NOW()
-            WHERE id = $2
+            WHERE id = $2 AND status = 'running'
             "#,
             self.table_name("ishikari_workflow_runs")
         );
@@ -137,7 +138,7 @@ impl ExecutionStorage {
         Ok(())
     }
 
-    /// Fail a workflow run.
+    /// Fail a workflow run, while it is running: a finished run keeps how it finished.
     pub async fn fail_workflow_run(
         &self,
         workflow_run_id: i64,
@@ -147,7 +148,7 @@ impl ExecutionStorage {
             r#"
             UPDATE {}
             SET status = 'failed', error = $1, completed_at = NOW()
-            WHERE id = $2
+            WHERE id = $2 AND status = 'running'
             "#,
             self.table_name("ishikari_workflow_runs")
         );
@@ -161,13 +162,13 @@ impl ExecutionStorage {
         Ok(())
     }
 
-    /// Cancel a workflow run.
+    /// Cancel a workflow run, while it is running.
     pub async fn cancel_workflow_run(&self, workflow_run_id: i64) -> Result<(), sqlx::Error> {
         let query = format!(
             r#"
             UPDATE {}
             SET status = 'cancelled', completed_at = NOW()
-            WHERE id = $2
+            WHERE id = $1 AND status = 'running'
             "#,
             self.table_name("ishikari_workflow_runs")
         );
@@ -475,21 +476,28 @@ impl ExecutionStorage {
     }
 
     /// Record how a node's execution ended, whether or not the run has a row for the node yet:
-    /// a run the admin started has none until its nodes run.
+    /// a run the admin started has none until its nodes run. With a claim, only while the
+    /// node's job is still executing on it (as its outcome is written): a run whose job was
+    /// cancelled, rescued or retried meanwhile records nothing. The job's row is locked to check
+    /// it, so a cancel or rescue being written is waited for and seen. Whether it was recorded.
     pub(crate) async fn record_node_execution(
         &self,
         record: &NodeRecord<'_>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         let query = format!(
             r#"
-            INSERT INTO {} (
+            WITH claimed AS (
+                SELECT 1 FROM {jobs}
+                WHERE id = $11 AND state = 'executing' AND claims = $12
+                FOR SHARE
+            )
+            INSERT INTO {nodes} (
                 workflow_run_id, node_id, node_type, status, inputs, output, error, skip_reason,
                 retry_count, duration_ms, started_at, completed_at
             )
-            VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::bigint,
-                NOW() - make_interval(secs => $10::bigint::float8 / 1000), NOW()
-            )
+            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::bigint,
+                   NOW() - make_interval(secs => $10::bigint::float8 / 1000), NOW()
+            WHERE $11::bigint IS NULL OR EXISTS (SELECT 1 FROM claimed)
             ON CONFLICT (workflow_run_id, node_id) DO UPDATE SET
                 node_type = EXCLUDED.node_type,
                 status = EXCLUDED.status,
@@ -502,10 +510,12 @@ impl ExecutionStorage {
                 started_at = EXCLUDED.started_at,
                 completed_at = EXCLUDED.completed_at
             "#,
-            self.table_name("ishikari_node_executions")
+            nodes = self.table_name("ishikari_node_executions"),
+            jobs = self.table_name("ishikari_jobs"),
         );
 
-        sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
+        let (job, claims) = record.claim.unzip();
+        let done = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
             .bind(record.workflow_run_id)
             .bind(record.node_id)
             .bind(record.node_type)
@@ -516,10 +526,12 @@ impl ExecutionStorage {
             .bind(record.skip_reason)
             .bind(record.retry_count)
             .bind(record.duration_ms)
+            .bind(job)
+            .bind(claims)
             .execute(&self.pool)
             .await?;
 
-        Ok(())
+        Ok(done.rows_affected() == 1)
     }
 
     /// The nodes the run skipped.
@@ -587,6 +599,9 @@ pub(crate) struct NodeRecord<'a> {
     pub skip_reason: Option<&'a str>,
     pub retry_count: i32,
     pub duration_ms: Option<i64>,
+    /// The node's job and the claim it runs on, fencing the record (see
+    /// [`ExecutionStorage::record_node_execution`]).
+    pub claim: Option<(i64, i64)>,
 }
 
 /// Database row for workflow runs.

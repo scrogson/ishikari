@@ -3,7 +3,8 @@
 //!
 //! A guest never reads a secret's value: `secret` gives it a placeholder, `{{secret:NAME}}`,
 //! which `fetch` replaces with the value in a request's headers, when the request is to one of
-//! the hosts the secret is bound to. A placeholder sent anywhere else fails the request.
+//! the hosts the secret is bound to, over https (plain http only to a loopback address, around
+//! any proxy). A placeholder sent anywhere else fails the request.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -80,13 +81,14 @@ impl Sandbox {
     }
 
     /// `value` with each placeholder replaced by its secret's value, when its secret may be
-    /// sent to `host` on `port`; the values put in it are added to `sent`, with their
-    /// placeholders.
+    /// sent to `host` on `port`, and over plain http (`clear`) only to a loopback address; the
+    /// values put in it are added to `sent`, with their placeholders.
     fn substitute(
         &self,
         value: &str,
         host: &str,
         port: u16,
+        clear: bool,
         sent: &mut Vec<(String, String)>,
     ) -> Result<String, String> {
         let mut substituted = String::with_capacity(value.len());
@@ -95,6 +97,9 @@ impl Sandbox {
             let bound = self.granted(name)?;
             if !allows(&bound.hosts, host, port) {
                 return Err(format!("the secret {name} may not be sent to {host}"));
+            }
+            if clear && !loopback(host) {
+                return Err(format!("the secret {name} is sent only over https"));
             }
             substituted.push_str(before);
             substituted.push_str(bound.value.expose());
@@ -120,6 +125,29 @@ impl Sandbox {
         false
     }
 
+    /// A line the guest printed to `stream` (`stdout`), kept with its logs, to the same lines
+    /// and bytes.
+    pub fn printed(&mut self, stream: &str, line: &str) {
+        self.keep(stream, line);
+    }
+
+    /// `message` as a line of `label`'s (a level or a stream), redacted and cut short, while
+    /// there's room for it.
+    fn keep(&mut self, label: &str, message: &str) {
+        if self.logs.len() >= MAX_LOG_LINES || self.log_bytes >= MAX_LOG_BYTES {
+            return;
+        }
+        let room = MAX_LOG_LINE_BYTES.min(MAX_LOG_BYTES - self.log_bytes);
+        // Redacted before it's cut short, where a secret's value cut in two couldn't be found.
+        // What's past the room by more than a secret's length can't be kept, nor be part of one
+        // that is, so it isn't searched.
+        let searched = prefix(message, room + self.redact.longest());
+        let line = format!("{label}: {}", self.redact.text(searched));
+        let line = prefix(&line, room).to_string();
+        self.log_bytes += line.len();
+        self.logs.push(line);
+    }
+
     fn remaining(&self) -> Duration {
         self.deadline.map_or(Duration::ZERO, |deadline| {
             deadline.saturating_duration_since(Instant::now())
@@ -129,24 +157,13 @@ impl Sandbox {
 
 impl Host for Sandbox {
     fn log(&mut self, level: Level, message: String) {
-        if self.logs.len() >= MAX_LOG_LINES || self.log_bytes >= MAX_LOG_BYTES {
-            return;
-        }
         let level = match level {
             Level::Debug => "debug",
             Level::Info => "info",
             Level::Warn => "warn",
             Level::Error => "error",
         };
-        let room = MAX_LOG_LINE_BYTES.min(MAX_LOG_BYTES - self.log_bytes);
-        // Redacted before it's cut short, where a secret's value cut in two couldn't be found.
-        // What's past the room by more than a secret's length can't be kept, nor be part of one
-        // that is, so it isn't searched.
-        let searched = prefix(&message, room + self.redact.longest());
-        let line = format!("{level}: {}", self.redact.text(searched));
-        let line = prefix(&line, room).to_string();
-        self.log_bytes += line.len();
-        self.logs.push(line);
+        self.keep(level, &message);
     }
 
     fn fetch(&mut self, request: Request) -> Result<Response, String> {
@@ -161,9 +178,9 @@ impl Host for Sandbox {
             .url
             .parse()
             .map_err(|e| format!("bad URL {}: {e}", request.url))?;
-        let default_port = match uri.scheme_str() {
-            Some("http") => 80,
-            Some("https") => 443,
+        let (default_port, clear) = match uri.scheme_str() {
+            Some("http") => (80, true),
+            Some("https") => (443, false),
             _ => return Err(format!("{} isn't an http or https URL", request.url)),
         };
         let host = uri.host().unwrap_or_default();
@@ -188,7 +205,7 @@ impl Host for Sandbox {
             if self.holds_granted(name.as_bytes()) {
                 return Err("a secret is sent only in a request's headers".into());
             }
-            headers.push((name, self.substitute(value, &host, port, &mut sent)?));
+            headers.push((name, self.substitute(value, &host, port, clear, &mut sent)?));
         }
         let mut builder = ureq::http::Request::builder()
             .method(request.method.as_str())
@@ -199,7 +216,12 @@ impl Host for Sandbox {
         let request = builder
             .body(request.body.unwrap_or_default())
             .map_err(|e| format!("bad request: {e}"))?;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let mut config = ureq::Agent::config_builder();
+        if clear && !sent.is_empty() {
+            // A proxy would read the secret: one in the clear goes straight to its loopback.
+            config = config.proxy(None);
+        }
+        let agent: ureq::Agent = config
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(remaining))
@@ -281,6 +303,17 @@ fn allows(allowed: &[String], host: &str, port: u16) -> bool {
     })
 }
 
+/// Whether `host`, a URL's, is a loopback address (`127.0.0.1`, `[::1]`). A name isn't, not
+/// even `localhost`: what it resolves to isn't the URL's to say.
+fn loopback(host: &str) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// The start of a placeholder; it ends at `}}`.
 const PLACEHOLDER: &str = "{{secret:";
 
@@ -335,7 +368,7 @@ pub(crate) fn prefix(text: &str, bytes: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{allows, Sandbox, MAX_LOG_BYTES, MAX_LOG_LINE_BYTES};
+    use super::{allows, loopback, Sandbox, MAX_LOG_BYTES, MAX_LOG_LINES, MAX_LOG_LINE_BYTES};
     use crate::runtime::bindings::ishikari::node::host::{Host, Level, Request};
     use ishikari::secrets::{BoundSecret, Secret};
     use std::collections::HashMap;
@@ -362,6 +395,26 @@ mod tests {
         // A line cut short at a character's boundary.
         let mut sandbox = Sandbox::default();
         sandbox.log(Level::Info, "é".repeat(MAX_LOG_LINE_BYTES));
+        assert!(sandbox.logs[0].len() <= MAX_LOG_LINE_BYTES);
+    }
+
+    /// What a guest prints is kept as its logs are, to the same lines and bytes: with them, not
+    /// past them.
+    #[test]
+    fn printed_lines_are_kept_with_the_logs() {
+        let mut sandbox = Sandbox::default();
+        for _ in 0..10 {
+            sandbox.log(Level::Info, "logged".into());
+        }
+        for _ in 0..(2 * MAX_LOG_LINES) {
+            sandbox.printed("stdout", "x");
+        }
+        assert_eq!(sandbox.logs.len(), MAX_LOG_LINES);
+        assert_eq!(sandbox.logs[10], "stdout: x");
+
+        let mut sandbox = Sandbox::default();
+        sandbox.printed("stderr", &"y".repeat(2 * MAX_LOG_LINE_BYTES));
+        assert!(sandbox.logs[0].starts_with("stderr: yyy"));
         assert!(sandbox.logs[0].len() <= MAX_LOG_LINE_BYTES);
     }
 
@@ -469,7 +522,11 @@ mod tests {
     fn granting(port: u16, hosts: &[&str]) -> Sandbox {
         let secrets = HashMap::from([("k".to_string(), bound(KEY, hosts))]);
         let mut sandbox = Sandbox::new(
-            vec![format!("127.0.0.1:{port}"), "localhost".into()],
+            vec![
+                format!("127.0.0.1:{port}"),
+                "localhost".into(),
+                "api.example.com".into(),
+            ],
             vec!["k".into()],
             Some(secrets),
         );
@@ -521,6 +578,31 @@ mod tests {
         };
         assert_eq!(header("x-key-sent"), "true");
         assert_eq!(header("x-echo"), "Bearer {{secret:k}}");
+    }
+
+    /// A secret is sent over https, or over plain http only to a loopback address: a guest
+    /// picks its URL's scheme, so a host the secret is bound to doesn't keep it off the wire.
+    #[test]
+    fn a_secret_is_sent_in_the_clear_only_to_loopback() {
+        let mut sandbox = granting(1, &["api.example.com", "localhost"]);
+        for url in ["http://api.example.com/", "http://localhost/"] {
+            let error = sandbox
+                .fetch(request(url.into(), "Bearer {{secret:k}}", None))
+                .unwrap_err();
+            assert!(error.ends_with("is sent only over https"), "{url}: {error}");
+        }
+        for host in ["127.0.0.1", "[::1]"] {
+            assert!(loopback(host), "{host}");
+        }
+        for host in [
+            "localhost",
+            "127.0.0.1.example.com",
+            "10.0.0.1",
+            "[::2]",
+            "",
+        ] {
+            assert!(!loopback(host), "{host}");
+        }
     }
 
     /// A request carrying a secret to a host it isn't bound to fails, though the module may

@@ -111,6 +111,69 @@ async fn node_executions_go_through_every_status() {
     db.finish().await;
 }
 
+/// A run is cancelled while it runs, and then keeps it; a finished run isn't cancelled.
+#[tokio::test]
+async fn a_run_is_cancelled_only_while_it_runs() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let definition: i64 = sqlx::query_scalar(
+        "INSERT INTO ishikari_workflow_definitions (name, nodes) VALUES ('etl', '[]') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let storage = ExecutionStorage::new(db.pool.clone());
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let workflow = Workflow::create(&db.pool, "etl", json!({}), None)
+            .await
+            .unwrap();
+        let run = storage
+            .create_workflow_run(
+                uuid::Uuid::new_v4(),
+                definition,
+                "etl",
+                1,
+                workflow.id,
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        runs.push(run);
+    }
+    let status = |run: i64| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM ishikari_workflow_runs WHERE id = $1",
+            )
+            .bind(run)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    storage.cancel_workflow_run(runs[0]).await.unwrap();
+    assert_eq!(status(runs[0]).await, "cancelled");
+    storage
+        .complete_workflow_run(runs[0], &json!({}))
+        .await
+        .unwrap();
+    storage.fail_workflow_run(runs[0], "late").await.unwrap();
+    assert_eq!(status(runs[0]).await, "cancelled", "and stays so");
+
+    storage
+        .complete_workflow_run(runs[1], &json!({}))
+        .await
+        .unwrap();
+    storage.cancel_workflow_run(runs[1]).await.unwrap();
+    assert_eq!(status(runs[1]).await, "completed");
+
+    db.finish().await;
+}
+
 /// Records the nodes it runs, completing them.
 struct Recorder(tokio::sync::mpsc::UnboundedSender<(i64, String, String)>);
 
@@ -343,12 +406,40 @@ async fn finished(
         if status != "running" {
             return (status, outputs.unwrap_or(Value::Null), error);
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "timed out waiting for the run to finish"
-        );
+        if start.elapsed() >= Duration::from_secs(10) {
+            panic!(
+                "timed out waiting for the run to finish; its jobs and nodes:\n{}",
+                stuck(pool, schema, run).await
+            );
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A run's jobs and recorded nodes, for a test that timed out waiting on it.
+async fn stuck(pool: &PgPool, schema: Option<&str>, run: i64) -> String {
+    let jobs: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT format('job %s: %s, attempt %s, claims %s, by %s, errors %s, meta %s',
+                       j.id, j.state, j.attempt, j.claims, j.attempted_by, j.errors, j.meta)
+         FROM {jobs} j JOIN {runs} r ON r.workflow_id = j.workflow_id
+         WHERE r.id = $1 ORDER BY j.id",
+        jobs = table(schema, "ishikari_jobs"),
+        runs = table(schema, "ishikari_workflow_runs"),
+    )))
+    .bind(run)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| vec![format!("reading the jobs failed: {e}")]);
+    let nodes: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT format('node %s: %s, error %s', node_id, status, error)
+         FROM {} WHERE workflow_run_id = $1 ORDER BY node_id",
+        table(schema, "ishikari_node_executions"),
+    )))
+    .bind(run)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| vec![format!("reading the nodes failed: {e}")]);
+    [jobs, nodes].concat().join("\n")
 }
 
 /// A node's recorded execution: its status, inputs, output, error, skip reason and duration.
@@ -695,6 +786,362 @@ async fn a_node_failing_its_last_attempt_fails_the_run() {
 
     engine.shutdown(Duration::from_secs(1)).await;
     db.finish().await;
+}
+
+/// Its first call says it has started, waits for the gate and then fails; every later call
+/// completes at once.
+struct FirstWaitsThenFails {
+    started: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Notify>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl NodeHandler for FirstWaitsThenFails {
+    async fn execute(&self, _ctx: &NodeContext, _pool: &PgPool) -> Result<NodeData, NodeError> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.started.notify_one();
+            self.gate.notified().await;
+            return Err(NodeError::ExecutionFailed("too late".into()));
+        }
+        Ok(NodeData::json(json!({ "ok": true })))
+    }
+}
+
+/// Waits for the gate, then completes.
+struct Gated(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl NodeHandler for Gated {
+    async fn execute(&self, _ctx: &NodeContext, _pool: &PgPool) -> Result<NodeData, NodeError> {
+        self.0.notified().await;
+        Ok(NodeData::json(json!({ "ok": true })))
+    }
+}
+
+/// Says it has started, then waits for the gate and completes.
+struct Entered {
+    started: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl NodeHandler for Entered {
+    async fn execute(&self, _ctx: &NodeContext, _pool: &PgPool) -> Result<NodeData, NodeError> {
+        self.started.notify_one();
+        self.gate.notified().await;
+        Ok(NodeData::json(json!({ "ok": true })))
+    }
+}
+
+/// The only job's state.
+async fn job_state(pool: &PgPool) -> String {
+    sqlx::query_scalar("SELECT state::text FROM ishikari_jobs")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A run's status and its node's, a while after the node's late result came in.
+async fn settled(pool: &PgPool, run: i64, node: &str) -> (String, String) {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, _, _) = finished(pool, None, run).await;
+    let (node, ..) = recorded(pool, None, run, node).await;
+    (status, node)
+}
+
+/// A node whose job is cancelled while it runs has failed, and fails its run; what the node
+/// returns after is dropped, as its job's outcome is, and doesn't complete the run.
+#[tokio::test]
+async fn a_node_cancelled_while_it_runs_leaves_its_run_failed() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let run = start_run(
+        &db.pool,
+        None,
+        json!({ "nodes": { "slow": { "type": "gated" } } }),
+        &["slow"],
+        json!({}),
+    )
+    .await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let types =
+        NodeTypes::new(db.pool.clone()).register(NodeSpec::new("gated"), Gated(gate.clone()));
+    let engine = start_engine(Postgres::new(db.pool.clone()), types);
+    common::eventually("the node runs", Duration::from_secs(10), || async {
+        job_state(&db.pool).await == "executing"
+    })
+    .await;
+    let id: i64 = sqlx::query_scalar("SELECT id FROM ishikari_jobs")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+
+    assert!(engine.cancel_job(id, Some("stop")).await.unwrap());
+    assert_eq!(finished(&db.pool, None, run).await.0, "failed");
+    gate.notify_one();
+    assert_eq!(
+        settled(&db.pool, run, "slow").await,
+        ("failed".into(), "failed".into())
+    );
+
+    engine.shutdown(Duration::from_secs(1)).await;
+    db.finish().await;
+}
+
+/// A node retried while it runs runs again; the first run's late failure (of its last attempt)
+/// is dropped, and doesn't fail the run the second run completed.
+#[tokio::test]
+async fn a_node_retried_while_it_runs_completes_its_run() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let run = start_run(
+        &db.pool,
+        None,
+        json!({ "nodes": { "slow": { "type": "first" } } }),
+        &["slow"],
+        json!({}),
+    )
+    .await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let handler = FirstWaitsThenFails {
+        started: started.clone(),
+        gate: gate.clone(),
+        calls: Default::default(),
+    };
+    let types = NodeTypes::new(db.pool.clone()).register(NodeSpec::new("first"), handler);
+    let engine = start_engine(Postgres::new(db.pool.clone()), types);
+    // Retried only once its first call is in the handler: a retry before it got there could
+    // reach the handler first, and be the call that waits.
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("the node runs");
+    let id: i64 = sqlx::query_scalar("SELECT id FROM ishikari_jobs")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+
+    assert!(engine.retry_job(id).await.unwrap());
+    assert_eq!(finished(&db.pool, None, run).await.0, "completed");
+    gate.notify_one();
+    assert_eq!(
+        settled(&db.pool, run, "slow").await,
+        ("completed".into(), "completed".into())
+    );
+    assert_eq!(job_state(&db.pool).await, "completed");
+
+    engine.shutdown(Duration::from_secs(1)).await;
+    db.finish().await;
+}
+
+/// Fails its first call, then completes.
+struct FailsOnce(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl NodeHandler for FailsOnce {
+    async fn execute(&self, _ctx: &NodeContext, _pool: &PgPool) -> Result<NodeData, NodeError> {
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return Err(NodeError::ExecutionFailed("not yet".into()));
+        }
+        Ok(NodeData::json(json!({ "ok": true })))
+    }
+}
+
+/// Runs its node types, and on its first call holds the result back until it's stopped: a job
+/// whose node has run and recorded what it did, given back before its outcome is written.
+#[derive(Clone)]
+struct HeldOnce {
+    types: Arc<NodeTypes>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl NodeRunner for HeldOnce {
+    async fn run(&self, job: &NodeJob, ctx: Context) -> PerformResult {
+        let result = self.types.run(job, ctx).await;
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::future::pending::<()>().await;
+        }
+        result
+    }
+}
+
+/// A node that fails its last attempt but is given back before its job is discarded runs
+/// again, and its run with it: the run is failed only when the job is.
+#[tokio::test]
+async fn a_node_given_back_after_failing_its_last_attempt_runs_its_run_again() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let run = start_run(
+        &db.pool,
+        None,
+        json!({ "nodes": { "flaky": { "type": "flaky" } } }),
+        &["flaky"],
+        json!({}),
+    )
+    .await;
+    let types = NodeTypes::new(db.pool.clone())
+        .register(NodeSpec::new("flaky"), FailsOnce(Default::default()));
+    let runner = HeldOnce {
+        types: Arc::new(types),
+        calls: Default::default(),
+    };
+    let engine = |runner: HeldOnce| {
+        Engine::builder("test")
+            .stager_interval(Duration::from_millis(20))
+            .with_state(Arc::new(NodeJobs::new(runner)))
+            .with_queue(Queue::builder(NodeJob::QUEUE).interval(Duration::from_millis(20)))
+            .start(Postgres::new(db.pool.clone()))
+    };
+
+    let first = engine(runner.clone());
+    common::eventually("the node fails", Duration::from_secs(10), || async {
+        recorded_status(&db.pool, run, "flaky").await.as_deref() == Some("failed")
+    })
+    .await;
+    first.shutdown(Duration::from_millis(50)).await;
+    assert_eq!(job_state(&db.pool).await, "available", "given back");
+
+    let second = engine(runner);
+    let (status, _, error) = finished(&db.pool, None, run).await;
+    assert_eq!((status.as_str(), error), ("completed", None));
+    assert_eq!(
+        recorded_status(&db.pool, run, "flaky").await.as_deref(),
+        Some("completed")
+    );
+
+    second.shutdown(Duration::from_secs(1)).await;
+    db.finish().await;
+}
+
+/// A node cancelled after it completed its run, before its job's outcome was written, fails the
+/// run: the run ends as its node's job does.
+#[tokio::test]
+async fn a_node_cancelled_after_completing_its_run_fails_it() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let run = start_run(
+        &db.pool,
+        None,
+        json!({ "nodes": { "quick": { "type": "quick" } } }),
+        &["quick"],
+        json!({}),
+    )
+    .await;
+    let types =
+        NodeTypes::new(db.pool.clone()).register(NodeSpec::new("quick"), FailsOnce(1.into()));
+    let runner = HeldOnce {
+        types: Arc::new(types),
+        calls: Default::default(),
+    };
+    let engine = Engine::builder("test")
+        .stager_interval(Duration::from_millis(20))
+        .with_state(Arc::new(NodeJobs::new(runner)))
+        .with_queue(Queue::builder(NodeJob::QUEUE).interval(Duration::from_millis(20)))
+        .start(Postgres::new(db.pool.clone()));
+    assert_eq!(finished(&db.pool, None, run).await.0, "completed");
+    assert_eq!(
+        job_state(&db.pool).await,
+        "executing",
+        "its outcome held back"
+    );
+
+    let id: i64 = sqlx::query_scalar("SELECT id FROM ishikari_jobs")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(engine.cancel_job(id, Some("stop")).await.unwrap());
+    let (status, _, error) = finished(&db.pool, None, run).await;
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        ("failed", Some("Node 'quick' failed: stop"))
+    );
+    assert_eq!(
+        recorded_status(&db.pool, run, "quick").await.as_deref(),
+        Some("failed")
+    );
+
+    engine.shutdown(Duration::from_millis(50)).await;
+    db.finish().await;
+}
+
+/// A node that returns while its job's cancel (or rescue) is being written doesn't overwrite
+/// the failure that cancel records once it commits.
+#[tokio::test]
+async fn a_node_returning_as_its_job_is_cancelled_stays_failed() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let run = start_run(
+        &db.pool,
+        None,
+        json!({ "nodes": { "gated": { "type": "gated" } } }),
+        &["gated"],
+        json!({}),
+    )
+    .await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let handler = Entered {
+        started: started.clone(),
+        gate: gate.clone(),
+    };
+    let types = NodeTypes::new(db.pool.clone()).register(NodeSpec::new("gated"), handler);
+    let engine = Engine::builder("test")
+        .stager_interval(Duration::from_millis(20))
+        .with_state(Arc::new(NodeJobs::new(types)))
+        .with_queue(Queue::builder(NodeJob::QUEUE).interval(Duration::from_millis(20)))
+        .start(Postgres::new(db.pool.clone()));
+    // The node is in its handler before the cancel starts, so it returns while the cancel is
+    // being written.
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("the node runs");
+
+    // A cancel, as far as recording the node failed, not yet committed.
+    let mut cancel = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE ishikari_jobs SET state = 'cancelled'")
+        .execute(&mut *cancel)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO ishikari_node_executions (workflow_run_id, node_id, node_type, status)
+         VALUES ($1, 'gated', 'gated', 'failed')
+         ON CONFLICT (workflow_run_id, node_id) DO UPDATE SET status = 'failed'",
+    )
+    .bind(run)
+    .execute(&mut *cancel)
+    .await
+    .unwrap();
+    gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel.commit().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(
+        recorded_status(&db.pool, run, "gated").await.as_deref(),
+        Some("failed")
+    );
+
+    engine.shutdown(Duration::from_millis(50)).await;
+    db.finish().await;
+}
+
+/// A node's recorded status, if it has one.
+async fn recorded_status(pool: &PgPool, run: i64, node: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT status FROM ishikari_node_executions WHERE workflow_run_id = $1 AND node_id = $2",
+    )
+    .bind(run)
+    .bind(node)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
 }
 
 /// Node types found as runs run (modules uploaded through the admin, say), each version with
@@ -1065,6 +1512,77 @@ async fn a_node_rescued_on_its_last_attempt_fails_the_run() {
     )
     .await;
     assert_eq!(nodes_recorded(&db.pool, run).await, ["lost"]);
+
+    engine.shutdown(Duration::from_secs(1)).await;
+    db.finish().await;
+}
+
+/// A node that completed its run and then lost its node, its job rescued on its last attempt
+/// and discarded, fails the run: the run ends as its node's job does.
+#[tokio::test]
+async fn a_node_rescued_after_completing_its_run_fails_it() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let run = start_run(
+        &db.pool,
+        None,
+        json!({ "nodes": { "lost": { "type": "hangs" } } }),
+        &["lost"],
+        json!({}),
+    )
+    .await;
+    // Its node completed it, then stopped before its job's outcome was written.
+    let lost = job_of(&db.pool, "lost").await;
+    sqlx::query(
+        "UPDATE ishikari_jobs SET state = 'executing', attempt = 1, attempted_by = '{gone}', \
+         attempted_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(lost)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ishikari_node_executions (workflow_run_id, node_id, node_type, status, \
+         retry_count) VALUES ($1, 'lost', 'hangs', 'completed', 0)",
+    )
+    .bind(run)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE ishikari_workflow_runs SET status = 'completed', completed_at = now() \
+         WHERE id = $1",
+    )
+    .bind(run)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let types = NodeTypes::new(db.pool.clone()).register(NodeSpec::new("hangs"), Hangs);
+    let engine = Engine::builder("test")
+        .node_timeout(Duration::from_millis(300))
+        .rescue_interval(Duration::from_millis(50))
+        .with_state(Arc::new(NodeJobs::new(types)))
+        .with_queue(Queue::builder(NodeJob::QUEUE).interval(Duration::from_millis(20)))
+        .start(Postgres::new(db.pool.clone()));
+    common::eventually("the job is discarded", Duration::from_secs(10), || async {
+        db.state(lost).await == "discarded"
+    })
+    .await;
+
+    let (status, _, error) = finished(&db.pool, None, run).await;
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        (
+            "failed",
+            Some("Node 'lost' failed: rescued: node gone stopped heartbeating")
+        )
+    );
+    assert_eq!(
+        recorded_status(&db.pool, run, "lost").await.as_deref(),
+        Some("failed")
+    );
 
     engine.shutdown(Duration::from_secs(1)).await;
     db.finish().await;

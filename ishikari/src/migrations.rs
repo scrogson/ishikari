@@ -124,20 +124,31 @@ pub async fn migrated_version<'e>(
 
 /// Bring `schema` up to [`CURRENT_VERSION`], applying only the versions it doesn't have yet.
 /// Returns the version it started from. An [invalid](is_valid_schema) schema is refused.
+///
+/// One host migrates a schema at a time (an advisory lock held by its transaction): hosts
+/// starting at once wait for the first, then find the schema installed.
 pub async fn migrate(pool: &PgPool, schema: &str) -> Result<i32, sqlx::Error> {
     if !is_valid_schema(schema) {
         return Err(sqlx::Error::Configuration(
             format!("invalid schema name {schema:?}").into(),
         ));
     }
-    let from = migrated_version(pool, schema).await?;
+    let installed = migrated_version(pool, schema).await?;
+    if installed >= CURRENT_VERSION {
+        return Ok(installed);
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("ishikari migrate {schema}"))
+        .execute(&mut *tx)
+        .await?;
+    let from = migrated_version(&mut *tx, schema).await?;
     if from < CURRENT_VERSION {
-        let mut tx = pool.begin().await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql(schema, from, CURRENT_VERSION)))
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
     }
+    tx.commit().await?;
     Ok(from)
 }
 

@@ -307,3 +307,24 @@ async fn a_list_takes_any_page_and_size() {
     }
     db.drop().await;
 }
+
+/// A queue's name is encoded in the links to its page, so one with a `/` or a space still opens.
+#[tokio::test]
+async fn a_queue_named_with_a_slash_links_to_its_page() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let ids = jobs(&db, 2, "a/b c", "available").await;
+    let app = ishikari_admin::app(AppState::with_schema(db.pool.clone(), &db.schema));
+
+    let html = body(get(&app, "/queues", &[]).await).await;
+    assert!(html.contains(r#"href="/queues/a%2Fb%20c""#), "{html}");
+
+    let html = body(get(&app, "/queues/a%2Fb%20c", &[]).await).await;
+    assert!(html.contains(r#"hx-get="/queues/a%2Fb%20c""#), "{html}");
+    let mut wanted = ids;
+    wanted.reverse();
+    assert_eq!(listed(&html), wanted);
+
+    db.drop().await;
+}
