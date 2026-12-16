@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
+
+All five crates move to 0.8.0. No migration. A module's secrets go only over https, and
+ishikari-wasm needs Rust 1.97: see Upgrading.
+
+### Upgrading
+
+- A module that sends a secret over plain http fails its request, unless the host is a loopback
+  address the secret is bound to: use https.
+- `EnvSecrets` refuses a secret whose variable ends in `_HOSTS`, and a secret's hosts refuse a
+  wildcard of a top-level domain (`*.com`): rename or rebind them.
+- ishikari-wasm needs Rust 1.97 (from 1.96), for wasmtime 50. The other crates still need 1.94.
 
 ### Changed
 
