@@ -920,7 +920,12 @@ mod tests {
             Backoff::Fixed(Duration::seconds(-5)),
             Backoff::Linear(Duration::seconds(5)),
         ] {
-            assert!((-1_000..=0).contains(&delay_ms(&backoff, 0)));
+            // Now, as read by next_retry: after this test's own clock read, and so up to as long
+            // after it as a slow runner takes between the two.
+            let before = Utc::now();
+            let at = backoff.next_retry(0);
+            let after = Utc::now();
+            assert!(before <= at && at <= after, "{before} <= {at} <= {after}");
         }
     }
 
