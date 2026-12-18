@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+Migration **v12**: paused queues.
+
+### Upgrading
+
+- **Run v12** (`ishikari generate migration --database-url …`, or `migrations::migrate`) before
+  starting engines on this version: a queue's claim reads `ishikari_queues`, and fails without it.
+
+### Added
+
+- Queues can be paused and resumed while engines run: `Postgres::pause_queue`, `resume_queue`,
+  `is_queue_paused` and `paused_queues`, and `Engine::pause_queue` and `resume_queue`. No node
+  claims a paused queue's jobs, which wait as available, until it's resumed; jobs already running
+  finish. The pause is kept in the database (`ishikari_queues`), so it holds on every node and
+  across restarts. Resuming wakes listening engines at once.
+
 ## 0.8.0
 
 All five crates move to 0.8.0. No migration. A module's secrets go only over https, and

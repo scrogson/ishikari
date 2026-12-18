@@ -69,7 +69,7 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   - `Engine::shutdown(grace)` stops them all.
 - **`engine/postgres.rs`**: `Postgres`, the storage (it carries the schema). Every job statement
   is here:
-  - claiming;
+  - claiming (none from a paused queue: `pause_queue`, `resume_queue`);
   - outcome writes, fenced on `state = 'executing' AND claims = $n` (each claim counts one);
   - staging;
   - rescue;
@@ -151,6 +151,7 @@ it creates.
 - v10: jobs' claims, counted, which fence a run's outcome; the hosts secrets are bound to; the
   versions of modules runs keep
 - v11: cron entries kept in the database (`ishikari_crons`)
+- v12: paused queues (`ishikari_queues`), which claims skip
 
 The installed version is the comment on `ishikari_jobs`. A new version means a new
 `migrations/v0N.sql` and a bump of `CURRENT_VERSION`.
