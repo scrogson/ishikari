@@ -318,13 +318,17 @@ impl Queue {
                 return;
             }
         };
-        for (id, cancelled) in moved {
+        for (id, claims, cancelled) in moved {
             let reason = if cancelled {
                 CancelReason::Cancelled
             } else {
                 CancelReason::Lost
             };
-            for run in running.jobs.values().filter(|run| run.id == id) {
+            for run in running
+                .jobs
+                .values()
+                .filter(|run| run.id == id && run.claims == claims)
+            {
                 info!(id, ?reason, "stopping a running job");
                 run.cancellation.cancel(reason);
             }
@@ -489,6 +493,9 @@ enum Outcome {
     Cancel(Option<String>),
     Snooze(u64),
     Error(ErrorKind, String, DateTime<Utc>),
+    /// Failed (the error) once told to stop for a shutdown: given back, not recorded, unless
+    /// that fails.
+    Interrupted(String),
 }
 
 impl Outcome {
@@ -497,25 +504,23 @@ impl Outcome {
             Outcome::Complete => "complete",
             Outcome::Cancel(_) => "cancel",
             Outcome::Snooze(_) => "snooze",
-            Outcome::Error(..) => "error",
+            Outcome::Error(..) | Outcome::Interrupted(_) => "error",
         }
     }
 }
 
-/// Run one claimed job and record its outcome. A run told to stop for a shutdown that then
-/// fails or cancels itself is given back with the attempt refunded instead: it was interrupted.
+/// Run one claimed job and record its outcome. A run that failed once told to stop for a
+/// shutdown is given back with the attempt refunded instead: it was interrupted.
 async fn run_job(storage: Arc<Postgres>, state: State, job: Job, cancellation: Cancellation) {
     let outcome = run(&job, state, &cancellation).await;
-    let interrupted = matches!(outcome, Outcome::Cancel(_) | Outcome::Error(..))
-        && cancellation.reason() == Some(CancelReason::Shutdown);
-    if interrupted {
+    if let Outcome::Interrupted(_) = outcome {
         match storage.give_back(&[(job.id, job.claims)]).await {
             Ok(_) => {
                 info!(id = job.id, "job stopped for shutdown; given back");
                 return;
             }
             Err(e) => {
-                error!(id = job.id, error = %e, "failed to give back a job stopped for shutdown; recording its outcome");
+                error!(id = job.id, error = %e, "failed to give back a job stopped for shutdown; recording its error");
             }
         }
     }
@@ -577,6 +582,8 @@ async fn run(job: &Job, state: State, cancellation: &Cancellation) -> Outcome {
         },
         None => run.await,
     };
+    // Told to stop for a shutdown before it returned: an error is the interruption's.
+    let interrupted = cancellation.reason() == Some(CancelReason::Shutdown);
 
     match result {
         Ok(Ok(Status::Complete(complete))) => {
@@ -593,11 +600,19 @@ async fn run(job: &Job, state: State, cancellation: &Cancellation) -> Outcome {
         }
         Ok(Err(e)) => {
             let error = error_chain(&*e);
+            if interrupted {
+                info!(id = job.id, error, "job stopped for shutdown");
+                return Outcome::Interrupted(error);
+            }
             error!(id = job.id, attempt = job.attempt, error, "job failed");
             Outcome::Error(ErrorKind::Error, error, retry_at(&*worker, job))
         }
         Err(panic_info) => {
             let panic_msg = extract_panic_message(&panic_info);
+            if interrupted {
+                info!(id = job.id, panic = %panic_msg, "job stopped for shutdown");
+                return Outcome::Interrupted(format!("Worker panicked: {panic_msg}"));
+            }
             error!(id = job.id, attempt = job.attempt, panic = %panic_msg, "worker panicked");
             Outcome::Error(
                 ErrorKind::Panic,
@@ -694,6 +709,10 @@ async fn write(storage: &Postgres, job: &Job, outcome: &Outcome) -> Result<(), s
             Outcome::Snooze(seconds) => storage.snooze(job, *seconds).await,
             Outcome::Error(kind, error, retry_at) => {
                 storage.error(job, *kind, error, *retry_at).await
+            }
+            Outcome::Interrupted(error) => {
+                let retry_at = default_backoff(job.attempt);
+                storage.error(job, ErrorKind::Error, error, retry_at).await
             }
         };
         let outcome = outcome.name();

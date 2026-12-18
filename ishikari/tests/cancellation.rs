@@ -26,11 +26,25 @@ fn see(id: String, reason: Option<CancelReason>) {
         .insert(id, reason);
 }
 
-/// Waits to be told to stop, then completes or fails.
+/// Waits to be told to stop, then completes, fails or cancels itself (`then`).
 #[ishikari::job]
 struct Watches {
     name: String,
-    complete: bool,
+    then: Then,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+enum Then {
+    Complete,
+    Fail,
+    Cancel,
+}
+
+fn watches(name: &str, then: Then) -> Watches {
+    Watches {
+        name: name.into(),
+        then,
+    }
 }
 
 #[ishikari::worker]
@@ -42,10 +56,10 @@ impl Worker for Watches {
         }
         assert!(ctx.is_cancelled());
         see(self.name.clone(), ctx.cancel_reason());
-        if self.complete {
-            Complete::default().into()
-        } else {
-            Err("stopped".into())
+        match self.then {
+            Then::Complete => Complete::default().into(),
+            Then::Fail => Err("stopped".into()),
+            Then::Cancel => Cancel::default().message("not wanted").into(),
         }
     }
 }
@@ -101,15 +115,9 @@ async fn cancelling_a_running_job_tells_its_worker() {
     let Some(db) = TestDb::new().await else {
         return;
     };
-    let job = ishikari::insert(
-        Watches {
-            name: "cancelled".into(),
-            complete: true,
-        },
-        &db.pool,
-    )
-    .await
-    .unwrap();
+    let job = ishikari::insert(watches("cancelled", Then::Complete), &db.pool)
+        .await
+        .unwrap();
     let engine = engine(&db);
     started(&db, job.id).await;
 
@@ -135,15 +143,9 @@ async fn a_job_moved_on_without_its_run_tells_its_worker() {
     let Some(db) = TestDb::new().await else {
         return;
     };
-    let job = ishikari::insert(
-        Watches {
-            name: "lost".into(),
-            complete: true,
-        },
-        &db.pool,
-    )
-    .await
-    .unwrap();
+    let job = ishikari::insert(watches("lost", Then::Complete), &db.pool)
+        .await
+        .unwrap();
     let engine = engine(&db);
     started(&db, job.id).await;
 
@@ -197,27 +199,19 @@ async fn shutdown_tells_running_jobs_and_gives_back_those_that_stop() {
     let Some(db) = TestDb::new().await else {
         return;
     };
-    let stops = ishikari::insert(
-        Watches {
-            name: "stops".into(),
-            complete: false,
-        },
-        &db.pool,
-    )
-    .await
-    .unwrap();
-    let finishes = ishikari::insert(
-        Watches {
-            name: "finishes".into(),
-            complete: true,
-        },
-        &db.pool,
-    )
-    .await
-    .unwrap();
+    let stops = ishikari::insert(watches("stops", Then::Fail), &db.pool)
+        .await
+        .unwrap();
+    let cancels = ishikari::insert(watches("cancels", Then::Cancel), &db.pool)
+        .await
+        .unwrap();
+    let finishes = ishikari::insert(watches("finishes", Then::Complete), &db.pool)
+        .await
+        .unwrap();
     let engine = engine(&db);
     started(&db, stops.id).await;
     started(&db, finishes.id).await;
+    started(&db, cancels.id).await;
 
     let start = Instant::now();
     let report = engine.shutdown(Duration::from_secs(10)).await;
@@ -228,7 +222,7 @@ async fn shutdown_tells_running_jobs_and_gives_back_those_that_stop() {
     assert_eq!(
         report,
         Shutdown {
-            finished: 2,
+            finished: 3,
             returned: 0
         }
     );
@@ -243,6 +237,11 @@ async fn shutdown_tells_running_jobs_and_gives_back_those_that_stop() {
         state_and_attempt(&db, finishes.id).await,
         ("completed".to_string(), 1),
         "the job that completed when told to stop is recorded"
+    );
+    assert_eq!(
+        state_and_attempt(&db, cancels.id).await,
+        ("cancelled".to_string(), 1),
+        "the job that cancelled itself when told to stop is recorded"
     );
 
     db.finish().await;

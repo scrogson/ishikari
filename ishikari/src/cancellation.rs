@@ -21,9 +21,9 @@ pub enum CancelReason {
     /// The run went past its worker's [`timeout`](crate::Worker::timeout). Its future is dropped
     /// and the attempt fails with a timeout; the token tells the tasks it started.
     Timeout,
-    /// The engine is shutting down. A run that then returns an error or [`Cancel`](crate::Cancel)
-    /// is given back to its queue with the attempt refunded, as one still running when the grace
-    /// period runs out is; one that completes or snoozes is recorded as usual.
+    /// The engine is shutting down. A run that then returns an error (or panics) is given back
+    /// to its queue with the attempt refunded, as one still running when the grace period runs
+    /// out is; one that completes, cancels or snoozes is recorded as usual.
     Shutdown,
 }
 
