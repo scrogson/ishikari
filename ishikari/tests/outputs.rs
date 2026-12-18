@@ -81,9 +81,11 @@ async fn a_completed_job_keeps_its_output() {
     let job = ishikari::insert(Exports { rows: 42 }, &db.pool)
         .await
         .unwrap();
-    let engine = engine(&db);
+    // None before it runs: read before an engine starts, which could complete it at once.
     assert_eq!(job.output, None);
-    assert_eq!(engine.job_output::<Report>(job.id).await.unwrap(), None);
+    let storage = Postgres::new(db.pool.clone());
+    assert_eq!(storage.job_output::<Report>(job.id).await.unwrap(), None);
+    let engine = engine(&db);
 
     finished(&db, job.id, "completed").await;
     let expected = Report {
