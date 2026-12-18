@@ -126,6 +126,13 @@ async fn a_job_without_an_output_has_none() {
         None
     );
     assert_eq!(engine.job(job.id).await.unwrap().unwrap().output, None);
+    // Tags another producer left NULL read as none.
+    sqlx::query("UPDATE ishikari_jobs SET tags = NULL WHERE id = $1")
+        .bind(job.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(engine.job(job.id).await.unwrap().unwrap().tags.is_empty());
     // A job that isn't there has none either.
     assert!(engine.job(job.id + 1000).await.unwrap().is_none());
     assert_eq!(

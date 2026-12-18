@@ -186,9 +186,29 @@ impl Complete {
     /// let complete = Complete::default().output(&Report { rows: 100 });
     /// ```
     pub fn output<T: serde::Serialize + ?Sized>(mut self, output: &T) -> Self {
-        self.output = Some(serde_json::to_value(output).map_err(|e| e.to_string()));
+        self.output = Some(to_jsonb(output));
         self
     }
+}
+
+/// `value` as JSON Postgres keeps as `jsonb`, which holds no NUL character (`\u0000`) in a
+/// string or a key: that would fail every write of the outcome.
+fn to_jsonb<T: serde::Serialize + ?Sized>(value: &T) -> Result<serde_json::Value, String> {
+    fn has_nul(json: &serde_json::Value) -> bool {
+        match json {
+            serde_json::Value::String(s) => s.contains('\0'),
+            serde_json::Value::Array(items) => items.iter().any(has_nul),
+            serde_json::Value::Object(map) => {
+                map.iter().any(|(k, v)| k.contains('\0') || has_nul(v))
+            }
+            _ => false,
+        }
+    }
+    let json = serde_json::to_value(value).map_err(|e| e.to_string())?;
+    if has_nul(&json) {
+        return Err("it has a NUL character (\\u0000), which Postgres can't keep".into());
+    }
+    Ok(json)
 }
 
 impl Cancel {
@@ -228,5 +248,20 @@ impl From<Cancel> for PerformResult {
 impl From<Snooze> for PerformResult {
     fn from(snooze: Snooze) -> Self {
         Ok(Status::Snooze(snooze))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_output_with_a_nul_character_is_refused() {
+        assert!(to_jsonb(&serde_json::json!({ "a": ["x\0y"] })).is_err());
+        assert!(to_jsonb(&serde_json::json!({ "k\0": 1 })).is_err());
+        assert_eq!(
+            to_jsonb(&"a backslash-u0000: \\u0000"),
+            Ok(serde_json::json!("a backslash-u0000: \\u0000"))
+        );
     }
 }

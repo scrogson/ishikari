@@ -543,8 +543,13 @@ impl Postgres {
     /// The job `id`, if there is one.
     pub async fn job(&self, id: i64) -> Result<Option<Job>, sqlx::Error> {
         let jobs = self.name("ishikari_jobs");
+        // Tags another producer left NULL (or with NULLs in them) are read as none, as in claim.
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT * FROM {jobs} WHERE id = $1"
+            "SELECT id, state, queue, worker, args, errors, attempt, max_attempts, priority, \
+                 array_remove(coalesce(tags, ARRAY[]::varchar[]), NULL) AS tags, meta, \
+                 attempted_by, inserted_at, scheduled_at, attempted_at, completed_at, \
+                 discarded_at, cancelled_at, workflow_id, claims, output \
+             FROM {jobs} WHERE id = $1"
         )))
         .bind(id)
         .fetch_optional(&*self.pool)
