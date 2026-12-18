@@ -16,6 +16,8 @@ Migration **v12**: paused queues.
   claims a paused queue's jobs, which wait as available, until it's resumed; jobs already running
   finish. The pause is kept in the database (`ishikari_queues`), so it holds on every node and
   across restarts. Resuming wakes listening engines at once.
+- The admin's Queues pages pause and resume a queue, and mark those paused; a paused queue is
+  listed even with no jobs. `QueueInfo` has `paused_at`.
 
 ## 0.8.0
 

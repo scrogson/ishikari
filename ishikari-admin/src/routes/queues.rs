@@ -2,7 +2,9 @@
 
 #![allow(clippy::type_complexity)]
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Form, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 use sqlx::PgPool;
 
@@ -75,6 +77,8 @@ pub struct QueueInfo {
     pub discarded: i64,
     pub cancelled: i64,
     pub total: i64,
+    /// When the queue was paused: no node claims its jobs until it's resumed.
+    pub paused_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl QueueInfo {
@@ -91,6 +95,7 @@ impl QueueInfo {
             discarded: 0,
             cancelled: 0,
             total: 0,
+            paused_at: None,
         };
         for (state, count) in counts {
             match state.as_str() {
@@ -106,6 +111,11 @@ impl QueueInfo {
             info.total += count;
         }
         info
+    }
+
+    /// Whether the queue is paused.
+    pub fn paused(&self) -> bool {
+        self.paused_at.is_some()
     }
 
     /// The jobs in `state`, when it's one of the counted states.
@@ -206,13 +216,105 @@ pub(crate) async fn queue_names(pool: &PgPool, schema: Option<&str>) -> Vec<Stri
 }
 
 /// Get all queues with their statistics.
+/// Those with jobs, and those paused (which may have none yet), by name.
 async fn get_queues(pool: &PgPool, schema: Option<&str>) -> Vec<QueueInfo> {
+    let paused = paused_queues(pool, schema).await;
+    let mut names = queue_names(pool, schema).await;
+    names.extend(paused.keys().cloned());
+    names.sort();
+    names.dedup();
     let mut queues = Vec::new();
-    for name in queue_names(pool, schema).await {
+    for name in names {
         let counts = count_by_state(pool, schema, Some(&name)).await;
-        queues.push(QueueInfo::from_counts(name, counts));
+        let mut info = QueueInfo::from_counts(name, counts);
+        info.paused_at = paused.get(&info.name).copied();
+        queues.push(info);
     }
     queues
+}
+
+/// The storage the admin's schema is in.
+fn storage(pool: &PgPool, schema: Option<&str>) -> ishikari::Postgres {
+    let storage = ishikari::Postgres::new(pool.clone());
+    match schema {
+        Some(schema) => storage.with_schema(schema),
+        None => storage,
+    }
+}
+
+/// The paused queues, by name, and when each was paused. None when they can't be read (as on
+/// a schema before v12), which is logged.
+async fn paused_queues(
+    pool: &PgPool,
+    schema: Option<&str>,
+) -> std::collections::HashMap<String, chrono::DateTime<chrono::Utc>> {
+    match storage(pool, schema).paused_queues().await {
+        Ok(paused) => paused.into_iter().map(|p| (p.queue, p.paused_at)).collect(),
+        Err(e) => {
+            tracing::error!(error = %e, "reading the paused queues (is the schema at v12?)");
+            Default::default()
+        }
+    }
+}
+
+/// The form of a queue's Pause or Resume button.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct QueueActionForm {
+    /// `list` to go back to the queues, else the queue's page.
+    pub back: String,
+}
+
+/// Pause the queue `name`: no node claims its jobs until it's resumed. Back to where the form
+/// was.
+pub async fn pause(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Form(form): Form<QueueActionForm>,
+) -> Response {
+    let paused = storage(&state.pool, state.schema())
+        .pause_queue(&name)
+        .await;
+    acted(&state, &name, &form, "pause", paused.map(|_| ()))
+}
+
+/// Resume the queue `name`: its jobs are claimed again. Back to where the form was.
+pub async fn resume(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Form(form): Form<QueueActionForm>,
+) -> Response {
+    let resumed = storage(&state.pool, state.schema())
+        .resume_queue(&name)
+        .await;
+    acted(&state, &name, &form, "resume", resumed.map(|_| ()))
+}
+
+fn acted(
+    state: &AppState,
+    name: &str,
+    form: &QueueActionForm,
+    verb: &str,
+    done: Result<(), sqlx::Error>,
+) -> Response {
+    if let Err(e) = done {
+        tracing::error!(queue = name, error = %e, "failed to {verb} a queue");
+        let refused = matches!(&e, sqlx::Error::Database(db)
+            if db.code().is_some_and(|code| code.starts_with("22") || code.starts_with("23")));
+        let status = if refused {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return (status, format!("Couldn't {verb} the queue: {e}")).into_response();
+    }
+    tracing::info!(queue = name, "queue {verb}d");
+    let to = if form.back == "list" {
+        format!("{}/queues", state.base_path)
+    } else {
+        format!("{}/queues/{}", state.base_path, path_segment(name))
+    };
+    Redirect::to(&to).into_response()
 }
 
 /// The `FROM ... WHERE ...` of a queue's jobs (the queue is `$1`), in `state` if given, and the
@@ -345,8 +447,24 @@ async fn read_queue_jobs(
         .collect()
 }
 
+/// `name` as a URL path segment: every byte but an unreserved one (`A-Z a-z 0-9 - . _ ~`)
+/// percent-encoded.
+fn path_segment(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Get statistics for a single queue.
 async fn get_queue_stats(pool: &PgPool, schema: Option<&str>, queue_name: &str) -> QueueInfo {
     let counts = count_by_state(pool, schema, Some(queue_name)).await;
-    QueueInfo::from_counts(queue_name.to_string(), counts)
+    let mut info = QueueInfo::from_counts(queue_name.to_string(), counts);
+    info.paused_at = paused_queues(pool, schema).await.remove(queue_name);
+    info
 }

@@ -51,7 +51,7 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   host's secrets and the hosts each is bound to (`AppState::with_secrets`), never showing a
   value. Its Schedules page lists the cron entries kept in the database
   (`ishikari::Crons`), with their next and last run, pauses, resumes, runs now and deletes them
-  and, with node modules, schedules a module.
+  and, with node modules, schedules a module. Its Queues pages pause and resume queues.
 - `ishikari-wasm` - `WasmModules`, node types uploaded as WebAssembly components (wasmtime,
   the `ishikari:node` world in `wit/node.wit`) or as TypeScript/JavaScript scripts, each call
   in a sandbox with its module's grants and limits. A script's types are stripped by swc
