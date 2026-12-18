@@ -954,6 +954,7 @@ mod tests {
             cancelled_at: None,
             workflow_id: None,
             claims: 1,
+            output: None,
         });
 
         let state = Arc::new(());
@@ -996,6 +997,7 @@ mod tests {
             cancelled_at: None,
             workflow_id: None,
             claims: 1,
+            output: None,
         });
 
         let test_state = Arc::new(TestState { value: 42 });
@@ -1042,6 +1044,7 @@ mod tests {
             cancelled_at: None,
             workflow_id: None,
             claims: 1,
+            output: None,
         });
 
         let test_state = Arc::new(TestState { value: 42 });

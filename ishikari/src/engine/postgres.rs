@@ -169,16 +169,21 @@ impl Postgres {
     /// Record a successful run, and in the same transaction release the jobs that were waiting
     /// only on it (and complete its workflow when it was the last step). False when the job had
     /// moved on.
-    pub(crate) async fn complete(&self, job: &Job) -> Result<bool, sqlx::Error> {
+    pub(crate) async fn complete(
+        &self,
+        job: &Job,
+        output: Option<&serde_json::Value>,
+    ) -> Result<bool, sqlx::Error> {
         let jobs = self.name("ishikari_jobs");
         let mut tx = self.pool.begin().await?;
         let done: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "UPDATE {jobs} SET state = 'completed', completed_at = now(), {release} \
+            "UPDATE {jobs} SET state = 'completed', completed_at = now(), output = $3, {release} \
              WHERE id = $1 AND state = 'executing' AND claims = $2 RETURNING workflow_id",
             release = release("'completed'", ""),
         )))
         .bind(job.id)
         .bind(job.claims)
+        .bind(output)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(workflow_id) = done else {
@@ -533,6 +538,38 @@ impl Postgres {
         }
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// The job `id`, if there is one.
+    pub async fn job(&self, id: i64) -> Result<Option<Job>, sqlx::Error> {
+        let jobs = self.name("ishikari_jobs");
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM {jobs} WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&*self.pool)
+        .await
+    }
+
+    /// The output the job `id` completed with ([`Complete::output`](crate::Complete::output)), as
+    /// a `T`: none while it hasn't completed, when it returned none, or when it's missing (pruned).
+    /// An output that doesn't fit `T` is a [decode error](sqlx::Error::Decode).
+    pub async fn job_output<T: serde::de::DeserializeOwned>(
+        &self,
+        id: i64,
+    ) -> Result<Option<T>, sqlx::Error> {
+        let jobs = self.name("ishikari_jobs");
+        let output: Option<Option<serde_json::Value>> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            format!("SELECT output FROM {jobs} WHERE id = $1"),
+        ))
+        .bind(id)
+        .fetch_optional(&*self.pool)
+        .await?;
+        output
+            .flatten()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))
     }
 
     /// Cancel a job that hasn't finished (waiting, available, scheduled, retryable or

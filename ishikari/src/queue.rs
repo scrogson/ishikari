@@ -489,7 +489,8 @@ pub(crate) fn extract_panic_message(panic: &Box<dyn Any + Send>) -> String {
 
 /// What a run came to, to be written back to its job.
 enum Outcome {
-    Complete,
+    /// Completed, with its output.
+    Complete(Option<serde_json::Value>),
     Cancel(Option<String>),
     Snooze(u64),
     Error(ErrorKind, String, DateTime<Utc>),
@@ -501,7 +502,7 @@ enum Outcome {
 impl Outcome {
     fn name(&self) -> &'static str {
         match self {
-            Outcome::Complete => "complete",
+            Outcome::Complete(_) => "complete",
             Outcome::Cancel(_) => "cancel",
             Outcome::Snooze(_) => "snooze",
             Outcome::Error(..) | Outcome::Interrupted(_) => "error",
@@ -586,10 +587,20 @@ async fn run(job: &Job, state: State, cancellation: &Cancellation) -> Outcome {
     let interrupted = cancellation.reason() == Some(CancelReason::Shutdown);
 
     match result {
-        Ok(Ok(Status::Complete(complete))) => {
-            info!(id = job.id, result = complete.0, "job completed");
-            Outcome::Complete
-        }
+        Ok(Ok(Status::Complete(complete))) => match complete.output.transpose() {
+            Ok(output) => {
+                info!(id = job.id, result = complete.message, "job completed");
+                Outcome::Complete(output)
+            }
+            Err(e) => {
+                error!(id = job.id, attempt = job.attempt, error = %e, "job's output couldn't be serialized");
+                Outcome::Error(
+                    ErrorKind::Error,
+                    format!("its output couldn't be serialized: {e}"),
+                    retry_at(&*worker, job),
+                )
+            }
+        },
         Ok(Ok(Status::Cancel(cancel))) => {
             info!(id = job.id, reason = cancel.0, "job cancelled");
             Outcome::Cancel(cancel.0)
@@ -704,7 +715,7 @@ async fn write(storage: &Postgres, job: &Job, outcome: &Outcome) -> Result<(), s
     let mut delay = Duration::from_millis(100);
     loop {
         let written = match outcome {
-            Outcome::Complete => storage.complete(job).await,
+            Outcome::Complete(output) => storage.complete(job, output.as_ref()).await,
             Outcome::Cancel(reason) => storage.cancel(job, reason.as_deref()).await,
             Outcome::Snooze(seconds) => storage.snooze(job, *seconds).await,
             Outcome::Error(kind, error, retry_at) => {

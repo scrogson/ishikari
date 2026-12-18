@@ -466,6 +466,19 @@ impl Engine {
         self.storage.retry_job(id).await
     }
 
+    /// The job `id`, if there is one; see [`Postgres::job`].
+    pub async fn job(&self, id: i64) -> Result<Option<Job>, sqlx::Error> {
+        self.storage.job(id).await
+    }
+
+    /// The output the job `id` completed with, as a `T`; see [`Postgres::job_output`].
+    pub async fn job_output<T: serde::de::DeserializeOwned>(
+        &self,
+        id: i64,
+    ) -> Result<Option<T>, sqlx::Error> {
+        self.storage.job_output(id).await
+    }
+
     /// Cancel a job and what depends on it; see [`Postgres::cancel_job`].
     pub async fn cancel_job(&self, id: i64, reason: Option<&str>) -> Result<bool, sqlx::Error> {
         self.storage.cancel_job(id, reason).await

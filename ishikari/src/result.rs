@@ -23,7 +23,8 @@
 /// Represents a successfully completed job.
 ///
 /// This type is used to indicate that a job has completed its execution successfully.
-/// It can optionally include a message describing the completion.
+/// It can optionally include a message describing the completion (logged), and an
+/// [output](Complete::output) kept with the job.
 ///
 /// # Examples
 ///
@@ -36,9 +37,16 @@
 /// // Complete with a message
 /// let complete = Complete::default()
 ///     .message("Successfully processed 100 records");
+///
+/// // Complete with an output, kept with the job
+/// let complete = Complete::default().output(&serde_json::json!({ "records": 100 }));
 /// ```
 #[derive(Debug, Default)]
-pub struct Complete(pub Option<String>);
+pub struct Complete {
+    pub(crate) message: Option<String>,
+    /// The output as JSON, or why it couldn't be serialized.
+    pub(crate) output: Option<Result<serde_json::Value, String>>,
+}
 
 /// Represents a cancelled job.
 ///
@@ -157,7 +165,28 @@ impl Complete {
     ///     .message("Processed 100 records successfully");
     /// ```
     pub fn message(mut self, message: impl ToString) -> Self {
-        self.0 = Some(message.to_string());
+        self.message = Some(message.to_string());
+        self
+    }
+
+    /// Keeps `output` with the job, as JSON: read it back with
+    /// [`Postgres::job_output`](crate::Postgres::job_output) or [`Job::output`](crate::Job::output).
+    /// An output that can't be serialized fails the attempt instead, as an error would.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use ishikari::Complete;
+    ///
+    /// #[derive(serde::Serialize)]
+    /// struct Report {
+    ///     rows: u64,
+    /// }
+    ///
+    /// let complete = Complete::default().output(&Report { rows: 100 });
+    /// ```
+    pub fn output<T: serde::Serialize + ?Sized>(mut self, output: &T) -> Self {
+        self.output = Some(serde_json::to_value(output).map_err(|e| e.to_string()));
         self
     }
 }

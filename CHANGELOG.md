@@ -2,7 +2,20 @@
 
 ## Unreleased
 
+Migration v12 (job outputs).
+
+### Upgrading
+
+- `Complete` is no longer a tuple struct: build it with `Complete::default().message(..)` (and
+  `.output(..)`) instead of `Complete(Some(..))`.
+- `Job` has a new field, `output`.
+
 ### Added
+
+- Job outputs: a worker completes with `Complete::default().output(&value)`, and the value is
+  kept as JSON in the job's new `output` column. Read it with `Engine::job_output::<T>(id)` /
+  `Postgres::job_output`, or `Engine::job(id)` and `Job::output` / `Job::output_as::<T>()`. An
+  output that can't be serialized fails the attempt.
 
 - A running job can stop cooperatively: `Context::cancelled()`, `is_cancelled()`,
   `cancel_reason()` and `cancellation_token()` (a `tokio_util` `CancellationToken`, re-exported).

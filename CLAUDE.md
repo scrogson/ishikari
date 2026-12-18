@@ -153,6 +153,7 @@ it creates.
 - v10: jobs' claims, counted, which fence a run's outcome; the hosts secrets are bound to; the
   versions of modules runs keep
 - v11: cron entries kept in the database (`ishikari_crons`)
+- v12: job outputs (`ishikari_jobs.output`, written on completion)
 
 The installed version is the comment on `ishikari_jobs`. A new version means a new
 `migrations/v0N.sql` and a bump of `CURRENT_VERSION`.
