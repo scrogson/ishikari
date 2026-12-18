@@ -1,7 +1,7 @@
 mod postgres;
 
 pub(crate) use postgres::qualified;
-pub use postgres::{ErrorKind, Postgres};
+pub use postgres::{ErrorKind, PausedQueue, Postgres};
 
 use crate::queue::{extract_panic_message, QueueBuilder, QueueStop, RESTART_AFTER};
 use crate::{Cron, InsertOpts, Inserted, Job, Stager, State, Worker};
@@ -469,6 +469,17 @@ impl Engine {
     /// Cancel a job and what depends on it; see [`Postgres::cancel_job`].
     pub async fn cancel_job(&self, id: i64, reason: Option<&str>) -> Result<bool, sqlx::Error> {
         self.storage.cancel_job(id, reason).await
+    }
+
+    /// Stop every node claiming `queue`'s jobs until it's resumed; see
+    /// [`Postgres::pause_queue`].
+    pub async fn pause_queue(&self, queue: &str) -> Result<bool, sqlx::Error> {
+        self.storage.pause_queue(queue).await
+    }
+
+    /// Claim a paused queue's jobs again; see [`Postgres::resume_queue`].
+    pub async fn resume_queue(&self, queue: &str) -> Result<bool, sqlx::Error> {
+        self.storage.resume_queue(queue).await
     }
 
     /// This node's name, as recorded in `ishikari_nodes` and in `attempted_by`.

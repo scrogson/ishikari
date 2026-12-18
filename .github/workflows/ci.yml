@@ -4,7 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    # Feature branches too: their PRs merge on green.
+    branches: [main, 'feat/**']
 
 env:
   CARGO_TERM_COLOR: always
