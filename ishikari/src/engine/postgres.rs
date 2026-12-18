@@ -171,16 +171,21 @@ impl Postgres {
     /// Record a successful run, and in the same transaction release the jobs that were waiting
     /// only on it (and complete its workflow when it was the last step). False when the job had
     /// moved on.
-    pub(crate) async fn complete(&self, job: &Job) -> Result<bool, sqlx::Error> {
+    pub(crate) async fn complete(
+        &self,
+        job: &Job,
+        output: Option<&serde_json::Value>,
+    ) -> Result<bool, sqlx::Error> {
         let jobs = self.name("ishikari_jobs");
         let mut tx = self.pool.begin().await?;
         let done: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "UPDATE {jobs} SET state = 'completed', completed_at = now(), {release} \
+            "UPDATE {jobs} SET state = 'completed', completed_at = now(), output = $3, {release} \
              WHERE id = $1 AND state = 'executing' AND claims = $2 RETURNING workflow_id",
             release = release("'completed'", ""),
         )))
         .bind(job.id)
         .bind(job.claims)
+        .bind(output)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(workflow_id) = done else {
@@ -537,6 +542,43 @@ impl Postgres {
         Ok(true)
     }
 
+    /// The job `id`, if there is one.
+    pub async fn job(&self, id: i64) -> Result<Option<Job>, sqlx::Error> {
+        let jobs = self.name("ishikari_jobs");
+        // Tags another producer left NULL (or with NULLs in them) are read as none, as in claim.
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, state, queue, worker, args, errors, attempt, max_attempts, priority, \
+                 array_remove(coalesce(tags, ARRAY[]::varchar[]), NULL) AS tags, meta, \
+                 attempted_by, inserted_at, scheduled_at, attempted_at, completed_at, \
+                 discarded_at, cancelled_at, workflow_id, claims, output \
+             FROM {jobs} WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&*self.pool)
+        .await
+    }
+
+    /// The output the job `id` completed with ([`Complete::output`](crate::Complete::output)), as
+    /// a `T`: none while it hasn't completed, when it returned none, or when it's missing (pruned).
+    /// An output that doesn't fit `T` is a [decode error](sqlx::Error::Decode).
+    pub async fn job_output<T: serde::de::DeserializeOwned>(
+        &self,
+        id: i64,
+    ) -> Result<Option<T>, sqlx::Error> {
+        let jobs = self.name("ishikari_jobs");
+        let output: Option<Option<serde_json::Value>> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            format!("SELECT output FROM {jobs} WHERE id = $1"),
+        ))
+        .bind(id)
+        .fetch_optional(&*self.pool)
+        .await?;
+        output
+            .flatten()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))
+    }
+
     /// Cancel a job that hasn't finished (waiting, available, scheduled, retryable or
     /// executing; an executing run's result is dropped), and everything that depends on it. A
     /// saga's step cancelled rolls the saga back; to cancel a saga without dropping a running
@@ -763,6 +805,26 @@ impl Postgres {
         .execute(&*self.pool)
         .await?;
         Ok(done.rows_affected() as usize)
+    }
+
+    /// Of the claimed jobs `(id, claims)`, those no longer executing under that claim, with
+    /// whether they were cancelled (rather than rescued, retried or deleted).
+    pub(crate) async fn moved_on(
+        &self,
+        jobs: &[(i64, i64)],
+    ) -> Result<Vec<(i64, i64, bool)>, sqlx::Error> {
+        let table = self.name("ishikari_jobs");
+        let (ids, claims): (Vec<i64>, Vec<i64>) = jobs.iter().copied().unzip();
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT r.id, r.claims, coalesce(j.state::text = 'cancelled', false) \
+             FROM unnest($1::bigint[], $2::bigint[]) AS r(id, claims) \
+             LEFT JOIN {table} AS j ON j.id = r.id \
+             WHERE j.id IS NULL OR j.state::text <> 'executing' OR j.claims <> r.claims"
+        )))
+        .bind(ids)
+        .bind(claims)
+        .fetch_all(&*self.pool)
+        .await
     }
 
     /// Remove `node`'s row (it is shutting down), and rows of nodes silent for a day.

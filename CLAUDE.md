@@ -83,7 +83,9 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   - releasing unique keys.
 - **`queue.rs`**: a loop per queue, claiming on each poll, when the engine's listener wakes it, and
   as slots free up while jobs wait. It tracks running jobs in a `JoinSet` (which bounds
-  concurrency) and drains on stop.
+  concurrency) and drains on stop. Each run's `CancellationToken` (`cancellation.rs`, in its
+  `Context`) is cancelled when its job moves on (checked each interval), at its timeout and on
+  shutdown, where a run that then fails is given back.
 - **`insert.rs`**: `insert`, `insert_with`, `insert_all`, `InsertOpts`, `Unique`, `Inserted`.
 - **`cron.rs`**: `Cron` entries, inserted once per slot through a unique key. `Crons` keeps entries
   in `ishikari_crons` (`CronEntry` to put, `StoredCron` read back), put, paused and deleted while
@@ -152,6 +154,7 @@ it creates.
   versions of modules runs keep
 - v11: cron entries kept in the database (`ishikari_crons`)
 - v12: paused queues (`ishikari_queues`), which claims skip
+- v13: job outputs (`ishikari_jobs.output`, written on completion)
 
 The installed version is the comment on `ishikari_jobs`. A new version means a new
 `migrations/v0N.sql` and a bump of `CURRENT_VERSION`.

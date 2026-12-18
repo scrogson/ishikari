@@ -141,9 +141,21 @@ pub struct Job {
     #[sqlx(default)]
     #[serde(default)]
     pub claims: i64,
+    /// What the job's run returned with [`Complete::output`](crate::Complete::output), once it
+    /// completed. A job read without it (a running job's) has none.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub output: Option<JsonValue>,
 }
 
 impl Job {
+    /// The job's [output](Job::output) as a `T`, if it has one.
+    pub fn output_as<T: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<Option<T>, serde_json::Error> {
+        self.output.clone().map(serde_json::from_value).transpose()
+    }
+
     /// The job's worker, from its args. Why they didn't fit names what was wrong (a field, a
     /// type) but never a value of theirs, which may be anything the job was given: the error is
     /// logged and kept with the job.

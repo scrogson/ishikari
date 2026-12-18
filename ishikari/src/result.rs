@@ -23,7 +23,8 @@
 /// Represents a successfully completed job.
 ///
 /// This type is used to indicate that a job has completed its execution successfully.
-/// It can optionally include a message describing the completion.
+/// It can optionally include a message describing the completion (logged), and an
+/// [output](Complete::output) kept with the job.
 ///
 /// # Examples
 ///
@@ -36,9 +37,16 @@
 /// // Complete with a message
 /// let complete = Complete::default()
 ///     .message("Successfully processed 100 records");
+///
+/// // Complete with an output, kept with the job
+/// let complete = Complete::default().output(&serde_json::json!({ "records": 100 }));
 /// ```
 #[derive(Debug, Default)]
-pub struct Complete(pub Option<String>);
+pub struct Complete {
+    pub(crate) message: Option<String>,
+    /// The output as JSON, or why it couldn't be serialized.
+    pub(crate) output: Option<Result<serde_json::Value, String>>,
+}
 
 /// Represents a cancelled job.
 ///
@@ -157,9 +165,50 @@ impl Complete {
     ///     .message("Processed 100 records successfully");
     /// ```
     pub fn message(mut self, message: impl ToString) -> Self {
-        self.0 = Some(message.to_string());
+        self.message = Some(message.to_string());
         self
     }
+
+    /// Keeps `output` with the job, as JSON: read it back with
+    /// [`Postgres::job_output`](crate::Postgres::job_output) or [`Job::output`](crate::Job::output).
+    /// An output that can't be serialized fails the attempt instead, as an error would.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use ishikari::Complete;
+    ///
+    /// #[derive(serde::Serialize)]
+    /// struct Report {
+    ///     rows: u64,
+    /// }
+    ///
+    /// let complete = Complete::default().output(&Report { rows: 100 });
+    /// ```
+    pub fn output<T: serde::Serialize + ?Sized>(mut self, output: &T) -> Self {
+        self.output = Some(to_jsonb(output));
+        self
+    }
+}
+
+/// `value` as JSON Postgres keeps as `jsonb`, which holds no NUL character (`\u0000`) in a
+/// string or a key: that would fail every write of the outcome.
+fn to_jsonb<T: serde::Serialize + ?Sized>(value: &T) -> Result<serde_json::Value, String> {
+    fn has_nul(json: &serde_json::Value) -> bool {
+        match json {
+            serde_json::Value::String(s) => s.contains('\0'),
+            serde_json::Value::Array(items) => items.iter().any(has_nul),
+            serde_json::Value::Object(map) => {
+                map.iter().any(|(k, v)| k.contains('\0') || has_nul(v))
+            }
+            _ => false,
+        }
+    }
+    let json = serde_json::to_value(value).map_err(|e| e.to_string())?;
+    if has_nul(&json) {
+        return Err("it has a NUL character (\\u0000), which Postgres can't keep".into());
+    }
+    Ok(json)
 }
 
 impl Cancel {
@@ -199,5 +248,20 @@ impl From<Cancel> for PerformResult {
 impl From<Snooze> for PerformResult {
     fn from(snooze: Snooze) -> Self {
         Ok(Status::Snooze(snooze))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_output_with_a_nul_character_is_refused() {
+        assert!(to_jsonb(&serde_json::json!({ "a": ["x\0y"] })).is_err());
+        assert!(to_jsonb(&serde_json::json!({ "k\0": 1 })).is_err());
+        assert_eq!(
+            to_jsonb(&"a backslash-u0000: \\u0000"),
+            Ok(serde_json::json!("a backslash-u0000: \\u0000"))
+        );
     }
 }

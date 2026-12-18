@@ -2,12 +2,16 @@
 
 ## Unreleased
 
-Migration **v12**: paused queues.
+Migrations **v12** (paused queues) and **v13** (job outputs).
 
 ### Upgrading
 
-- **Run v12** (`ishikari generate migration --database-url …`, or `migrations::migrate`) before
-  starting engines on this version: a queue's claim reads `ishikari_queues`, and fails without it.
+- **Run v12 and v13** (`ishikari generate migration --database-url …`, or `migrations::migrate`)
+  before starting engines on this version: a queue's claim reads `ishikari_queues`, and fails
+  without it.
+- `Complete` is no longer a tuple struct: build it with `Complete::default().message(..)` (and
+  `.output(..)`) instead of `Complete(Some(..))`.
+- `Job` has a new field, `output`.
 
 ### Added
 
@@ -18,6 +22,16 @@ Migration **v12**: paused queues.
   across restarts. Resuming wakes listening engines at once.
 - The admin's Queues pages pause and resume a queue, and mark those paused; a paused queue is
   listed even with no jobs. `QueueInfo` has `paused_at`.
+- Job outputs: a worker completes with `Complete::default().output(&value)`, and the value is
+  kept as JSON in the job's new `output` column. Read it with `Engine::job_output::<T>(id)` /
+  `Postgres::job_output`, or `Engine::job(id)` and `Job::output` / `Job::output_as::<T>()`. An
+  output that can't be serialized fails the attempt.
+- A running job can stop cooperatively: `Context::cancelled()`, `is_cancelled()`,
+  `cancel_reason()` and `cancellation_token()` (a `tokio_util` `CancellationToken`, re-exported).
+  The token is cancelled when the job is cancelled (`cancel_job`) or moves on without the run
+  (rescued, retried), checked every queue interval; when it runs past its timeout; and when its
+  engine shuts down. A run told to stop for shutdown that then fails is given back with its
+  attempt refunded; one that completes, cancels or snoozes is recorded.
 
 ## 0.8.0
 

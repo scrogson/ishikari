@@ -21,7 +21,7 @@
 use sqlx::{PgExecutor, PgPool};
 
 /// The newest schema version.
-pub const CURRENT_VERSION: i32 = 12;
+pub const CURRENT_VERSION: i32 = 13;
 
 /// The schema used when none is given.
 pub const DEFAULT_SCHEMA: &str = "public";
@@ -39,6 +39,7 @@ const VERSIONS: [&str; CURRENT_VERSION as usize] = [
     include_str!("../migrations/v10.sql"),
     include_str!("../migrations/v11.sql"),
     include_str!("../migrations/v12.sql"),
+    include_str!("../migrations/v13.sql"),
 ];
 
 /// Whether `schema` may hold ishikari's tables: a name Postgres takes as it is, unquoted, of
