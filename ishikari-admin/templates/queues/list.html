@@ -13,6 +13,20 @@
 <th class="ik-num"><span class="inline-flex items-center gap-1.5 {{ tone }}"><span class="ik-swatch"></span>{{ label }}</span></th>
 {% endmacro %}
 
+{% macro pause_button(name, paused, back) %}
+{% if paused %}
+<form method="post" action="{{ base_path }}/queues/{{ name|urlencode_strict }}/resume">
+    <input type="hidden" name="back" value="{{ back }}">
+    <button type="submit" class="ik-btn ik-btn-ghost ik-btn-xs" title="Its jobs are claimed again">Resume</button>
+</form>
+{% else %}
+<form method="post" action="{{ base_path }}/queues/{{ name|urlencode_strict }}/pause">
+    <input type="hidden" name="back" value="{{ back }}">
+    <button type="submit" class="ik-btn ik-btn-ghost ik-btn-xs" title="No node claims its jobs until it's resumed; jobs running finish">Pause</button>
+</form>
+{% endif %}
+{% endmacro %}
+
 {% block title %}Queues{% endblock %}
 
 {% block content %}
@@ -40,12 +54,16 @@
                     {% call head("Completed", "ik-tone-success") %}
                     {% call head("Discarded", "ik-tone-danger") %}
                     <th class="ik-num">Total</th>
+                    <th class="text-right">Claiming</th>
                 </tr>
             </thead>
             <tbody>
                 {% for queue in queues %}
                 <tr>
-                    <td><a class="ik-link ik-mono font-medium" href="{{ base_path }}/queues/{{ queue.name|urlencode_strict }}">{{ queue.name }}</a></td>
+                    <td><span class="inline-flex items-center gap-1.5">
+                        <a class="ik-link ik-mono font-medium" href="{{ base_path }}/queues/{{ queue.name|urlencode_strict }}">{{ queue.name }}</a>
+                        {% if let Some(at) = queue.paused_at %}<span class="ik-badge ik-badge-sm ik-tone-warning" title="Paused {{ at.format("%Y-%m-%d %H:%M") }} UTC">paused</span>{% endif %}
+                    </span></td>
                     <td class="w-40 min-w-32">
                         <div class="ik-meter" role="img" aria-label="{{ queue.name }} jobs by state">
                             {% call segment("Available", queue.available, "ik-tone-primary") %}
@@ -64,6 +82,7 @@
                     <td class="ik-num">{% call num(queue.completed) %}</td>
                     <td class="ik-num">{% if queue.discarded > 0 %}<span class="font-medium text-ik-danger">{{ queue.discarded|count }}</span>{% else %}<span class="ik-none">0</span>{% endif %}</td>
                     <td class="ik-num font-semibold">{{ queue.total|count }}</td>
+                    <td class="text-right">{% call pause_button(queue.name, queue.paused(), "list") %}</td>
                 </tr>
                 {% endfor %}
             </tbody>

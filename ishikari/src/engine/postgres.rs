@@ -84,7 +84,7 @@ impl Postgres {
         if limit <= 0 {
             return Ok(vec![]);
         }
-        let jobs = self.name("ishikari_jobs");
+        let (jobs, queues) = (self.name("ishikari_jobs"), self.name("ishikari_queues"));
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             WITH subset AS (
@@ -93,6 +93,8 @@ impl Postgres {
                 WHERE state = 'available'
                   AND queue = $1
                   AND attempt < max_attempts
+                  AND NOT EXISTS (SELECT 1 FROM {queues}
+                                  WHERE name = $1 AND paused_at IS NOT NULL)
                 ORDER BY priority ASC, scheduled_at ASC, id ASC
                 LIMIT $2
                 FOR UPDATE SKIP LOCKED
@@ -573,6 +575,74 @@ impl Postgres {
         Ok(true)
     }
 
+    /// Pause `queue`: no node claims its jobs until it's [resumed](Postgres::resume_queue).
+    /// They stay as they are, so jobs inserted, staged or retried into it wait as available;
+    /// jobs already running finish. The pause is kept in the database (`ishikari_queues`), so it
+    /// holds on every node, for engines started later too, until it's resumed. A queue needn't
+    /// have jobs, or be run by any engine, to be paused.
+    ///
+    /// A claim already under way when the pause commits may still start its jobs; none starts
+    /// after. Returns false when the queue was already paused.
+    pub async fn pause_queue(&self, queue: &str) -> Result<bool, sqlx::Error> {
+        let queues = self.name("ishikari_queues");
+        let paused = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {queues} AS q (name, paused_at) VALUES ($1, now()) \
+             ON CONFLICT (name) DO UPDATE SET paused_at = now(), updated_at = now() \
+             WHERE q.paused_at IS NULL"
+        )))
+        .bind(queue)
+        .execute(&*self.pool)
+        .await?;
+        Ok(paused.rows_affected() > 0)
+    }
+
+    /// Resume a [paused](Postgres::pause_queue) queue: its jobs are claimed again, at once by
+    /// engines listening for available jobs, else at their queue's next poll. Returns false when
+    /// the queue wasn't paused.
+    pub async fn resume_queue(&self, queue: &str) -> Result<bool, sqlx::Error> {
+        let (queues, channel) = (self.name("ishikari_queues"), self.channel().await?);
+        let resumed: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            r#"
+            WITH resumed AS (
+                UPDATE {queues} SET paused_at = NULL, updated_at = now()
+                WHERE name = $1 AND paused_at IS NOT NULL
+                RETURNING name
+            )
+            SELECT 1 FROM resumed, pg_notify($2, json_build_object('queue', resumed.name)::text)
+            "#
+        )))
+        .bind(queue)
+        .bind(channel)
+        .fetch_optional(&*self.pool)
+        .await?;
+        Ok(resumed.is_some())
+    }
+
+    /// Whether `queue` is [paused](Postgres::pause_queue).
+    pub async fn is_queue_paused(&self, queue: &str) -> Result<bool, sqlx::Error> {
+        let queues = self.name("ishikari_queues");
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM {queues} WHERE name = $1 AND paused_at IS NOT NULL)"
+        )))
+        .bind(queue)
+        .fetch_one(&*self.pool)
+        .await
+    }
+
+    /// The [paused](Postgres::pause_queue) queues, in order of their names.
+    pub async fn paused_queues(&self) -> Result<Vec<PausedQueue>, sqlx::Error> {
+        let queues = self.name("ishikari_queues");
+        let rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT name, paused_at FROM {queues} WHERE paused_at IS NOT NULL ORDER BY name"
+        )))
+        .fetch_all(&*self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(queue, paused_at)| PausedQueue { queue, paused_at })
+            .collect())
+    }
+
     /// Delete up to `limit` finished jobs (completed, cancelled or discarded) older than
     /// `older_than`, keeping jobs whose workflow hasn't finished, and remove their dependency
     /// rows. Then delete finished workflows left without jobs. Returns how many jobs were
@@ -806,6 +876,15 @@ impl ErrorKind {
 
 /// An entry of a job's `errors`: `{attempt, at, kind, error}`. A NUL is left out of the
 /// error: Postgres refuses one in jsonb, and the outcome couldn't be written.
+/// A [paused](Postgres::pause_queue) queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PausedQueue {
+    /// The queue's name.
+    pub queue: String,
+    /// When it was paused.
+    pub paused_at: DateTime<Utc>,
+}
+
 pub(crate) fn error_record(attempt: i32, kind: ErrorKind, error: &str) -> serde_json::Value {
     serde_json::json!({
         "attempt": attempt,

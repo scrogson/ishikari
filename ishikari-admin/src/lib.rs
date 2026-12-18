@@ -359,6 +359,8 @@ fn routes() -> Router<AppState> {
         // Queues
         .route("/queues", get(routes::queues::list))
         .route("/queues/{name}", get(routes::queues::show))
+        .route("/queues/{name}/pause", post(routes::queues::pause))
+        .route("/queues/{name}/resume", post(routes::queues::resume))
         // Analytics
         .route("/analytics", get(routes::analytics::index))
         // Dependencies
