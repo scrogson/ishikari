@@ -161,6 +161,7 @@ pub mod __private {
     pub use typetag;
 }
 
+mod cancellation;
 mod cron;
 mod engine;
 mod insert;
@@ -184,6 +185,7 @@ pub mod secrets;
 
 pub use ishikari_macros::{job, worker};
 
+pub use cancellation::{CancelReason, CancellationToken, WaitForCancellationFuture};
 pub use cron::{CatchUp, Cron, CronEntry, CronError, Crons, StoredCron, UnreadableCron};
 pub use engine::{Engine, EngineBuilder, EngineName, ErrorKind, Postgres, Shutdown};
 pub use insert::{insert_all, insert_with, InsertOpts, Inserted, Unique};
@@ -198,7 +200,9 @@ pub use workflows::{Workflow, WorkflowState};
 
 /// A prelude for building Ishikari workers.
 pub mod prelude {
-    pub use crate::{Cancel, Complete, Context, PerformResult, Snooze, Status, Worker};
+    pub use crate::{
+        Cancel, CancelReason, Complete, Context, PerformResult, Snooze, Status, Worker,
+    };
 }
 
 pub(crate) type State = Arc<dyn std::any::Any + Send + Sync>;
@@ -301,6 +305,7 @@ use std::sync::Arc;
 pub struct Context {
     pub(crate) job: Arc<Job>,
     pub(crate) state: State,
+    pub(crate) cancellation: cancellation::Cancellation,
 }
 
 /// Worker context.
@@ -309,7 +314,70 @@ pub struct Context {
 /// registered with the `Engine`.
 impl Context {
     pub(crate) fn new(job: Arc<Job>, state: State) -> Self {
-        Self { job, state }
+        Self {
+            job,
+            state,
+            cancellation: Default::default(),
+        }
+    }
+
+    /// The context for a run that `cancellation` stops.
+    pub(crate) fn with_cancellation(mut self, cancellation: cancellation::Cancellation) -> Self {
+        self.cancellation = cancellation;
+        self
+    }
+
+    /// Resolves once this run should stop: its job was cancelled or moved on without it, it ran
+    /// past its timeout, or its engine is shutting down. [`cancel_reason`](Context::cancel_reason)
+    /// says which.
+    ///
+    /// A cancelled job's running worker learns of it within its queue's
+    /// [`interval`](crate::QueueBuilder::interval).
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use ishikari::prelude::*;
+    /// use std::time::Duration;
+    ///
+    /// #[ishikari::job]
+    /// struct Export;
+    ///
+    /// #[ishikari::worker]
+    /// impl Worker for Export {
+    ///     async fn perform(&self, ctx: Context) -> PerformResult {
+    ///         loop {
+    ///             tokio::select! {
+    ///                 _ = ctx.cancelled() => {
+    ///                     return Err(format!("stopped: {:?}", ctx.cancel_reason()).into());
+    ///                 }
+    ///                 _ = tokio::time::sleep(Duration::from_secs(1)) => {
+    ///                     // export the next batch, returning once there are none left
+    /// #                   return Complete::default().into();
+    ///                 }
+    ///             }
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    pub fn cancelled(&self) -> WaitForCancellationFuture<'_> {
+        self.cancellation.token().cancelled()
+    }
+
+    /// Whether this run should stop; see [`cancelled`](Context::cancelled).
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation.token().is_cancelled()
+    }
+
+    /// Why this run should stop, once it should.
+    pub fn cancel_reason(&self) -> Option<CancelReason> {
+        self.cancellation.reason()
+    }
+
+    /// This run's token, to hand to the tasks it starts (a [child
+    /// token](CancellationToken::child_token) stops them with it).
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.cancellation.token().clone()
     }
 
     /// Returns a reference to the `Job` being executed.

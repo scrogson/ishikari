@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A running job can stop cooperatively: `Context::cancelled()`, `is_cancelled()`,
+  `cancel_reason()` and `cancellation_token()` (a `tokio_util` `CancellationToken`, re-exported).
+  The token is cancelled when the job is cancelled (`cancel_job`) or moves on without the run
+  (rescued, retried), checked every queue interval; when it runs past its timeout; and when its
+  engine shuts down. A run told to stop for shutdown that then fails or cancels itself is given
+  back with its attempt refunded; one that completes is recorded.
+
 ## 0.8.0
 
 All five crates move to 0.8.0. No migration. A module's secrets go only over https, and

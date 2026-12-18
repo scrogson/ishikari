@@ -695,6 +695,26 @@ impl Postgres {
         Ok(done.rows_affected() as usize)
     }
 
+    /// Of the claimed jobs `(id, claims)`, those no longer executing under that claim: cancelled
+    /// (true), or rescued, retried or deleted (false).
+    pub(crate) async fn moved_on(
+        &self,
+        jobs: &[(i64, i64)],
+    ) -> Result<Vec<(i64, bool)>, sqlx::Error> {
+        let table = self.name("ishikari_jobs");
+        let (ids, claims): (Vec<i64>, Vec<i64>) = jobs.iter().copied().unzip();
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT r.id, coalesce(j.state::text = 'cancelled', false) \
+             FROM unnest($1::bigint[], $2::bigint[]) AS r(id, claims) \
+             LEFT JOIN {table} AS j ON j.id = r.id \
+             WHERE j.id IS NULL OR j.state::text <> 'executing' OR j.claims <> r.claims"
+        )))
+        .bind(ids)
+        .bind(claims)
+        .fetch_all(&*self.pool)
+        .await
+    }
+
     /// Remove `node`'s row (it is shutting down), and rows of nodes silent for a day.
     pub(crate) async fn forget_node(&self, node: &str) -> Result<(), sqlx::Error> {
         let nodes = self.name("ishikari_nodes");

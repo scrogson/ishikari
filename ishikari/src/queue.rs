@@ -36,7 +36,8 @@
 //! # }
 //! ```
 
-use crate::{Backoff, Context, ErrorKind, Job, Postgres, State, Status, Worker};
+use crate::cancellation::Cancellation;
+use crate::{Backoff, CancelReason, Context, ErrorKind, Job, Postgres, State, Status, Worker};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::FutureExt;
 use std::any::Any;
@@ -267,6 +268,9 @@ impl Queue {
     async fn claim(&mut self, running: &mut Running) -> Instant {
         let mut interval = tokio::time::interval(self.interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // How often running jobs are checked for having been cancelled or moved on.
+        let mut check = tokio::time::interval(self.interval);
+        check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // Whether jobs may be waiting: the last claim filled every free slot, or there was no
         // slot to claim into. A slot that frees up is then refilled at once.
         let mut waiting = false;
@@ -287,7 +291,42 @@ impl Queue {
                         waiting = self.execute_jobs(running).await;
                     }
                 }
+                _ = check.tick(), if !running.jobs.is_empty() => {
+                    self.stop_moved_on(running).await;
+                }
                 deadline = stop_requested(&mut self.stop) => return deadline,
+            }
+        }
+    }
+
+    /// Cancel the runs whose jobs were cancelled or moved on without them (rescued, retried or
+    /// deleted) while they ran.
+    async fn stop_moved_on(&self, running: &Running) {
+        let claimed: Vec<(i64, i64)> = running
+            .jobs
+            .values()
+            .filter(|run| !run.cancellation.token().is_cancelled())
+            .map(|run| (run.id, run.claims))
+            .collect();
+        if claimed.is_empty() {
+            return;
+        }
+        let moved = match self.storage.moved_on(&claimed).await {
+            Ok(moved) => moved,
+            Err(e) => {
+                warn!(error = %e, "failed to check running jobs for cancellation");
+                return;
+            }
+        };
+        for (id, cancelled) in moved {
+            let reason = if cancelled {
+                CancelReason::Cancelled
+            } else {
+                CancelReason::Lost
+            };
+            for run in running.jobs.values().filter(|run| run.id == id) {
+                info!(id, ?reason, "stopping a running job");
+                run.cancellation.cancel(reason);
             }
         }
     }
@@ -316,22 +355,30 @@ impl Queue {
         }
         let (count, filled) = (jobs.len(), jobs.len() == free);
         for job in jobs {
-            let claimed = (job.id, job.claims);
+            let run = Run {
+                id: job.id,
+                claims: job.claims,
+                cancellation: Cancellation::default(),
+            };
             let handle = running.set.spawn(run_job(
                 Arc::clone(&self.storage),
                 Arc::clone(&self.state),
                 job,
+                run.cancellation.clone(),
             ));
-            running.jobs.insert(handle.id(), claimed);
+            running.jobs.insert(handle.id(), run);
         }
         info!(count, "executing jobs");
         filled
     }
 
-    /// Stop claiming, let running jobs finish until `deadline`, then abort the rest and give
-    /// their jobs back to the queue with the attempt refunded: they were interrupted, not
-    /// failed.
+    /// Stop claiming, tell running jobs to stop ([`CancelReason::Shutdown`]) and let them finish
+    /// until `deadline`, then abort the rest and give their jobs back to the queue with the
+    /// attempt refunded: they were interrupted, not failed.
     async fn drain(self, mut running: Running, deadline: Instant) -> QueueStop {
+        for run in running.jobs.values() {
+            run.cancellation.cancel(CancelReason::Shutdown);
+        }
         let mut finished = 0;
         let grace = tokio::time::sleep_until(deadline.into());
         tokio::pin!(grace);
@@ -344,7 +391,11 @@ impl Queue {
                 _ = &mut grace => break,
             }
         }
-        let left: Vec<(i64, i64)> = running.jobs.values().copied().collect();
+        let left: Vec<(i64, i64)> = running
+            .jobs
+            .values()
+            .map(|run| (run.id, run.claims))
+            .collect();
         running.set.abort_all();
         while running.set.join_next().await.is_some() {}
         let returned = if left.is_empty() {
@@ -372,11 +423,18 @@ pub struct QueueStop {
     pub returned: usize,
 }
 
-/// A queue's running jobs: their tasks, and the (id, claims) of the job each task runs.
+/// A queue's running jobs: their tasks, and the run of the job each task runs.
 #[derive(Default)]
 struct Running {
     set: JoinSet<()>,
-    jobs: HashMap<tokio::task::Id, (i64, i64)>,
+    jobs: HashMap<tokio::task::Id, Run>,
+}
+
+/// A running job: its id, the claim it runs under, and what stops it.
+struct Run {
+    id: i64,
+    claims: i64,
+    cancellation: Cancellation,
 }
 
 impl Running {
@@ -444,14 +502,28 @@ impl Outcome {
     }
 }
 
-/// Run one claimed job and record its outcome.
-async fn run_job(storage: Arc<Postgres>, state: State, job: Job) {
-    let outcome = run(&job, state).await;
+/// Run one claimed job and record its outcome. A run told to stop for a shutdown that then
+/// fails or cancels itself is given back with the attempt refunded instead: it was interrupted.
+async fn run_job(storage: Arc<Postgres>, state: State, job: Job, cancellation: Cancellation) {
+    let outcome = run(&job, state, &cancellation).await;
+    let interrupted = matches!(outcome, Outcome::Cancel(_) | Outcome::Error(..))
+        && cancellation.reason() == Some(CancelReason::Shutdown);
+    if interrupted {
+        match storage.give_back(&[(job.id, job.claims)]).await {
+            Ok(_) => {
+                info!(id = job.id, "job stopped for shutdown; given back");
+                return;
+            }
+            Err(e) => {
+                error!(id = job.id, error = %e, "failed to give back a job stopped for shutdown; recording its outcome");
+            }
+        }
+    }
     record(&storage, &job, &outcome).await;
 }
 
 /// Run the job's worker, turning its panics and its timeout into errors.
-async fn run(job: &Job, state: State) -> Outcome {
+async fn run(job: &Job, state: State, cancellation: &Cancellation) -> Outcome {
     let worker = match job.worker() {
         Ok(worker) => worker,
         Err(_) if unknown_worker(job) => {
@@ -485,7 +557,8 @@ async fn run(job: &Job, state: State) -> Outcome {
             );
         }
     };
-    let context = Context::new(Arc::new(job.clone()), state);
+    let context =
+        Context::new(Arc::new(job.clone()), state).with_cancellation(cancellation.clone());
 
     // Wrap perform in catch_unwind to handle panics gracefully, and in the worker's timeout.
     let run = AssertUnwindSafe(worker.perform(context)).catch_unwind();
@@ -493,6 +566,7 @@ async fn run(job: &Job, state: State) -> Outcome {
         Some(limit) => match tokio::time::timeout(limit, run).await {
             Ok(result) => result,
             Err(_) => {
+                cancellation.cancel(CancelReason::Timeout);
                 error!(id = job.id, attempt = job.attempt, ?limit, "job timed out");
                 return Outcome::Error(
                     ErrorKind::Timeout,
