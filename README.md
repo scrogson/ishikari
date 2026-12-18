@@ -157,6 +157,11 @@ queues then rely on polling.
 `engine.retry_job(id)` and `engine.cancel_job(id, reason)` act on single jobs, workflow steps
 included.
 
+`engine.pause_queue("mail")` stops every node claiming the queue's jobs until
+`engine.resume_queue("mail")`: they wait, available, and jobs already running finish. The pause is
+kept in the database (schema v12), so it holds across nodes and restarts; `Postgres` has the same
+calls, with `is_queue_paused` and `paused_queues`, for an app instance that runs no engine.
+
 ## Workflows
 
 ```rust

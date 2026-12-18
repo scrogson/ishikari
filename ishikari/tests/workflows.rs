@@ -277,9 +277,19 @@ async fn progress_shows_each_step() {
         .await
         .unwrap();
     let _engine = engine("test", db.pool.clone());
-    eventually("the workflow fails", Duration::from_secs(10), || async {
-        workflow_state(&db, wf.id).await == "failed"
-    })
+    // The workflow fails once "sources" is discarded; "hero", which waits on nothing, may still
+    // be running then.
+    eventually(
+        "the workflow fails and hero completes",
+        Duration::from_secs(10),
+        || async {
+            workflow_state(&db, wf.id).await == "failed"
+                && Workflow::progress(&db.pool, wf.id, None)
+                    .await
+                    .unwrap()
+                    .is_some_and(|p| p.steps[3].state == ishikari::JobState::Completed)
+        },
+    )
     .await;
 
     let progress = Workflow::progress(&db.pool, wf.id, None)

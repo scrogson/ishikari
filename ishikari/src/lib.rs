@@ -187,7 +187,7 @@ pub use ishikari_macros::{job, worker};
 
 pub use cancellation::{CancelReason, CancellationToken, WaitForCancellationFuture};
 pub use cron::{CatchUp, Cron, CronEntry, CronError, Crons, StoredCron, UnreadableCron};
-pub use engine::{Engine, EngineBuilder, EngineName, ErrorKind, Postgres, Shutdown};
+pub use engine::{Engine, EngineBuilder, EngineName, ErrorKind, PausedQueue, Postgres, Shutdown};
 pub use insert::{insert_all, insert_with, InsertOpts, Inserted, Unique};
 pub use model::{Job, JobState};
 pub use queue::{Queue, QueueStop};
@@ -876,10 +876,12 @@ mod tests {
         assert!((15..=17).contains(&diff3)); // ~16 seconds
     }
 
-    /// The delay `backoff` gives `attempt`, in milliseconds.
+    /// The delay `backoff` gives `attempt`, in milliseconds. `next_retry` reads the clock itself,
+    /// so ours is read after it: a delay is then never over-counted, and every range these tests
+    /// check ends at the exact delay.
     fn delay_ms(backoff: &Backoff, attempt: i32) -> i64 {
-        let now = Utc::now();
-        (backoff.next_retry(attempt) - now).num_milliseconds()
+        let next = backoff.next_retry(attempt);
+        (next - Utc::now()).num_milliseconds()
     }
 
     #[test]

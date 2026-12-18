@@ -12,8 +12,19 @@
             <span aria-hidden="true">/</span>
             <span class="ik-mono">{{ queue_name }}</span>
         </nav>
-        <h1 class="ik-title ik-mono">{{ queue_name }}</h1>
-        <p class="ik-subtitle"><span class="tabular-nums">{{ total|count }}</span> jobs{% if let Some(s) = current_state %} <span class="ik-muted">·</span> {{ s }}{% endif %}</p>
+        <h1 class="ik-title ik-mono">{{ queue_name }}{% if stats.paused() %} <span class="ik-badge ik-tone-warning">paused</span>{% endif %}</h1>
+        <p class="ik-subtitle"><span class="tabular-nums">{{ total|count }}</span> jobs{% if let Some(s) = current_state %} <span class="ik-muted">·</span> {{ s }}{% endif %}{% if let Some(at) = stats.paused_at %} <span class="ik-muted">·</span> paused {{ at.format("%Y-%m-%d %H:%M") }} UTC: no node claims its jobs until it's resumed{% endif %}</p>
+    </div>
+    <div class="flex gap-2">
+        {% if stats.paused() %}
+        <form method="post" action="{{ base_path }}/queues/{{ queue_name|urlencode_strict }}/resume">
+            <button type="submit" class="ik-btn ik-btn-primary ik-btn-sm" title="Its jobs are claimed again">Resume queue</button>
+        </form>
+        {% else %}
+        <form method="post" action="{{ base_path }}/queues/{{ queue_name|urlencode_strict }}/pause">
+            <button type="submit" class="ik-btn ik-btn-sm" title="No node claims its jobs until it's resumed; jobs running finish">Pause queue</button>
+        </form>
+        {% endif %}
     </div>
 </header>
 

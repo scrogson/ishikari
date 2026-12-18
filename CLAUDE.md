@@ -51,7 +51,7 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   host's secrets and the hosts each is bound to (`AppState::with_secrets`), never showing a
   value. Its Schedules page lists the cron entries kept in the database
   (`ishikari::Crons`), with their next and last run, pauses, resumes, runs now and deletes them
-  and, with node modules, schedules a module.
+  and, with node modules, schedules a module. Its Queues pages pause and resume queues.
 - `ishikari-wasm` - `WasmModules`, node types uploaded as WebAssembly components (wasmtime,
   the `ishikari:node` world in `wit/node.wit`) or as TypeScript/JavaScript scripts, each call
   in a sandbox with its module's grants and limits. A script's types are stripped by swc
@@ -69,7 +69,7 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   - `Engine::shutdown(grace)` stops them all.
 - **`engine/postgres.rs`**: `Postgres`, the storage (it carries the schema). Every job statement
   is here:
-  - claiming;
+  - claiming (none from a paused queue: `pause_queue`, `resume_queue`);
   - outcome writes, fenced on `state = 'executing' AND claims = $n` (each claim counts one);
   - staging;
   - rescue;
@@ -153,7 +153,8 @@ it creates.
 - v10: jobs' claims, counted, which fence a run's outcome; the hosts secrets are bound to; the
   versions of modules runs keep
 - v11: cron entries kept in the database (`ishikari_crons`)
-- v12: job outputs (`ishikari_jobs.output`, written on completion)
+- v12: paused queues (`ishikari_queues`), which claims skip
+- v13: job outputs (`ishikari_jobs.output`, written on completion)
 
 The installed version is the comment on `ishikari_jobs`. A new version means a new
 `migrations/v0N.sql` and a bump of `CURRENT_VERSION`.
