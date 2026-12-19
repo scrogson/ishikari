@@ -161,6 +161,7 @@ pub mod __private {
     pub use typetag;
 }
 
+mod backend;
 mod cancellation;
 mod cron;
 mod engine;
@@ -185,6 +186,7 @@ pub mod secrets;
 
 pub use ishikari_macros::{job, worker};
 
+pub use backend::Backend;
 pub use cancellation::{CancelReason, CancellationToken, WaitForCancellationFuture};
 pub use cron::{CatchUp, Cron, CronEntry, CronError, Crons, StoredCron, UnreadableCron};
 pub use engine::{Engine, EngineBuilder, EngineName, ErrorKind, PausedQueue, Postgres, Shutdown};

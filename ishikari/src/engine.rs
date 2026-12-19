@@ -4,7 +4,7 @@ pub(crate) use postgres::qualified;
 pub use postgres::{ErrorKind, PausedQueue, Postgres};
 
 use crate::queue::{extract_panic_message, QueueBuilder, QueueStop, RESTART_AFTER};
-use crate::{Cron, InsertOpts, Inserted, Job, Stager, State, Worker};
+use crate::{Backend, Cron, InsertOpts, Inserted, Job, Stager, State, Worker};
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use serde::Serialize;
@@ -258,7 +258,7 @@ impl EngineBuilder {
     /// Each of its background tasks (the queues, heartbeat, stager, rescuer, resolver, cron,
     /// pruner and listener) is restarted if it panics, after a backoff, and the panic is logged
     /// at error.
-    pub fn start(self, storage: Postgres) -> Engine {
+    pub fn start<B: Backend>(self, storage: B) -> Engine<B> {
         let storage = Arc::new(match self.schema {
             Some(schema) => storage.with_schema(schema),
             None => storage,
@@ -285,14 +285,9 @@ impl EngineBuilder {
             rescuer(s.clone(), every, node_timeout, unowned_after)
         }));
 
-        let (pool, every) = (storage.pool.clone(), self.resolver_interval);
-        let schema = storage.schema().map(str::to_string);
+        let (s, every) = (storage.clone(), self.resolver_interval);
         tasks.push(spawn_supervised("dependency resolver", move || {
-            let mut resolver = crate::dependencies::DependencyResolver::new(pool.clone(), every);
-            if let Some(schema) = &schema {
-                resolver = resolver.schema(schema);
-            }
-            spawned(resolver.start())
+            spawned(s.start_resolver(every))
         }));
 
         if let Some(after) = self.prune_after {
@@ -310,7 +305,7 @@ impl EngineBuilder {
         let (s, crons) = (storage.clone(), Arc::new(self.crons));
         let (every, catch_up) = (self.cron_interval, self.cron_catch_up);
         tasks.push(spawn_supervised("cron", move || {
-            cron_task(s.clone(), crons.clone(), every, catch_up)
+            s.clone().run_crons(crons.clone(), every, catch_up)
         }));
 
         let stager_interval = self.stager_interval.unwrap_or(Duration::from_secs(1));
@@ -328,7 +323,7 @@ impl EngineBuilder {
         if self.listen && !wakes.is_empty() {
             let (s, wakes) = (storage.clone(), wakes.clone());
             tasks.push(spawn_supervised("listener", move || {
-                listener(s.clone(), wakes.clone())
+                s.clone().listen(wakes.clone())
             }));
         }
 
@@ -374,10 +369,10 @@ impl EngineBuilder {
 /// jobs are aborted and given back to their queues (with the attempt refunded) while the runtime
 /// lasts, its background tasks are aborted and its node's row is left for the rescuer.
 #[must_use = "an engine stops when it is dropped"]
-pub struct Engine {
+pub struct Engine<B: Backend = Postgres> {
     name: EngineName,
     node: Arc<str>,
-    storage: Arc<Postgres>,
+    storage: Arc<B>,
     /// The background tasks, each supervised.
     tasks: Vec<JoinHandle<()>>,
     queues: Vec<JoinHandle<QueueStop>>,
@@ -426,7 +421,9 @@ impl Engine {
     pub fn postgres() -> EngineBuilder {
         Self::builder("default")
     }
+}
 
+impl<B: Backend> Engine<B> {
     /// The engine's name.
     pub fn name(&self) -> &EngineName {
         &self.name
@@ -476,7 +473,12 @@ impl Engine {
         &self,
         id: i64,
     ) -> Result<Option<T>, sqlx::Error> {
-        self.storage.job_output(id).await
+        self.storage
+            .job_output_value(id)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))
     }
 
     /// Cancel a job and what depends on it; see [`Postgres::cancel_job`].
@@ -501,7 +503,7 @@ impl Engine {
     }
 
     /// The engine's storage.
-    pub fn storage(&self) -> &Postgres {
+    pub fn storage(&self) -> &B {
         &self.storage
     }
 
@@ -510,7 +512,7 @@ impl Engine {
     where
         J: Debug + Serialize + Worker + Send + Sync + 'static,
     {
-        self.insert_tx(job, &*self.storage.pool)
+        self.insert_tx(job, self.storage.pool())
     }
 
     /// Insert a job into this engine's schema on the given connection, for example inside the
@@ -518,7 +520,7 @@ impl Engine {
     pub fn insert_tx<'c, J, A>(&self, job: J, conn: A) -> BoxFuture<'c, Result<Job, sqlx::Error>>
     where
         J: Debug + Serialize + Worker + Send + Sync + 'static,
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
+        A: sqlx::Acquire<'c, Database = B::Db> + Send + 'c,
     {
         let inserted = self.insert_with(job, InsertOpts::new(), conn);
         Box::pin(async move { inserted.await.map(Inserted::into_job) })
@@ -533,13 +535,13 @@ impl Engine {
     ) -> BoxFuture<'c, Result<Inserted, sqlx::Error>>
     where
         J: Debug + Serialize + Worker + Send + Sync + 'static,
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
+        A: sqlx::Acquire<'c, Database = B::Db> + Send + 'c,
     {
-        crate::insert_with(job, opts.schema_or(self.storage.schema()), conn)
+        B::insert_with(job, opts.schema_or(self.storage.schema()), conn)
     }
 }
 
-impl Drop for Engine {
+impl<B: Backend> Drop for Engine<B> {
     /// Stop without waiting; see [`Engine`]. After [`shutdown`](Engine::shutdown) there is
     /// nothing left to stop.
     fn drop(&mut self) {
@@ -624,8 +626,8 @@ pub(crate) fn default_node_name(engine: &str) -> String {
 }
 
 /// Keep this node's row fresh so its running jobs aren't taken for lost.
-pub(crate) async fn heartbeat(
-    storage: Arc<Postgres>,
+pub(crate) async fn heartbeat<B: Backend>(
+    storage: Arc<B>,
     node: Arc<str>,
     queues: Vec<String>,
     every: Duration,
@@ -643,7 +645,7 @@ pub(crate) async fn heartbeat(
 /// job's queue whenever a job is inserted available or becomes available (staged, released by
 /// its upstreams, retried, given back). Notifications sent while the connection was down are
 /// lost, so every queue is woken on (re)connecting; polling covers the rest.
-async fn listener(storage: Arc<Postgres>, wakes: HashMap<String, Arc<Notify>>) {
+pub(crate) async fn listener(storage: Arc<Postgres>, wakes: HashMap<String, Arc<Notify>>) {
     let wake_all = move |wakes: &HashMap<String, Arc<Notify>>| {
         wakes.values().for_each(|wake| wake.notify_one());
     };
@@ -705,8 +707,8 @@ fn queue_of(payload: &str) -> Option<String> {
 }
 
 /// Give back jobs whose node stopped heartbeating.
-async fn rescuer(
-    storage: Arc<Postgres>,
+async fn rescuer<B: Backend>(
+    storage: Arc<B>,
     every: Duration,
     node_timeout: Duration,
     unowned_after: Duration,
@@ -729,7 +731,7 @@ async fn rescuer(
 /// starting `catch_up` in the past. Each entry goes on from its last slot that is in, never
 /// further back than `catch_up`: older slots' jobs may have been pruned, and inserting them again
 /// would run them twice.
-async fn cron_task(
+pub(crate) async fn cron_task(
     storage: Arc<Postgres>,
     crons: Arc<Vec<Cron>>,
     every: Duration,
@@ -746,7 +748,7 @@ async fn cron_task(
 }
 
 /// Delete old finished jobs, 1,000 at a time, until none are left, then wait for the next tick.
-async fn pruner(storage: Arc<Postgres>, after: Duration, every: Duration) {
+async fn pruner<B: Backend>(storage: Arc<B>, after: Duration, every: Duration) {
     let mut interval = tokio::time::interval(every);
     loop {
         interval.tick().await;
