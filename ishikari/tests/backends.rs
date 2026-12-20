@@ -6,15 +6,13 @@ mod common;
 
 use common::{eventually, TestDb};
 use ishikari::prelude::*;
-use ishikari::workflows::{
-    Dag, Pipeline, Workflow, WorkflowDatabase, WorkflowProgress, WorkflowState,
-};
+use ishikari::workflows::{Dag, Pipeline, Workflow, WorkflowProgress, WorkflowState};
 use ishikari::{Backend, Cron, Engine, ErrorKind, InsertOpts, JobState, Postgres, Queue, Unique};
 use std::time::Duration;
 
 /// A fresh, migrated store of one backend, and how to look inside it.
 trait Harness: Sized {
-    type B: Backend<Db: WorkflowDatabase> + Clone;
+    type B: Backend + Clone;
 
     /// `None` when database tests are switched off.
     async fn start() -> Option<Self>;
@@ -335,7 +333,7 @@ async fn a_unique_job_is_inserted_once<H: Harness>() {
     // No engine: nothing runs the jobs.
     let insert = |job: Report| {
         let opts = InsertOpts::new().unique(Unique::new());
-        H::B::insert_with(job, opts, backend.pool())
+        ishikari::insert_with(job, opts, backend.pool())
     };
     let first = insert(Report).await.unwrap();
     let second = insert(Report).await.unwrap();
@@ -348,7 +346,7 @@ async fn a_unique_job_is_inserted_once<H: Harness>() {
 async fn a_job_is_given_back_when_it_moved_on_without_its_run<H: Harness>() {
     let Some(h) = H::start().await else { return };
     let backend = h.backend();
-    let job = H::B::insert_with(Report, InsertOpts::new(), backend.pool())
+    let job = ishikari::insert_with(Report, InsertOpts::new(), backend.pool())
         .await
         .unwrap()
         .into_job();
@@ -373,7 +371,7 @@ async fn a_job_is_given_back_when_it_moved_on_without_its_run<H: Harness>() {
 async fn a_job_whose_node_stopped_is_rescued<H: Harness>() {
     let Some(h) = H::start().await else { return };
     let backend = h.backend();
-    let job = H::B::insert_with(Report, InsertOpts::new(), backend.pool())
+    let job = ishikari::insert_with(Report, InsertOpts::new(), backend.pool())
         .await
         .unwrap()
         .into_job();
@@ -452,7 +450,7 @@ async fn two_engines_insert_each_cron_slot_once<H: Harness>() {
 async fn finished_jobs_are_pruned_after_a_while<H: Harness>() {
     let Some(h) = H::start().await else { return };
     let backend = h.backend();
-    let job = H::B::insert_with(Report, InsertOpts::new(), backend.pool())
+    let job = ishikari::insert_with(Report, InsertOpts::new(), backend.pool())
         .await
         .unwrap()
         .into_job();
@@ -472,7 +470,7 @@ async fn finished_jobs_are_pruned_after_a_while<H: Harness>() {
 }
 
 /// Workflow `id` and its steps.
-async fn progress<B: Backend<Db: WorkflowDatabase>>(backend: &B, id: i64) -> WorkflowProgress {
+async fn progress<B: Backend>(backend: &B, id: i64) -> WorkflowProgress {
     Workflow::progress(backend.pool(), id, None)
         .await
         .unwrap()
@@ -1062,6 +1060,52 @@ macro_rules! scenarios {
     };
 }
 
+/// A job inserted in the caller's transaction exists only once it commits, on either database:
+/// `ishikari::insert` is generic over the transaction's.
+async fn an_insert_is_kept_only_when_the_callers_transaction_commits<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let engine = engine(backend.clone());
+
+    let mut tx = backend.pool().begin().await.unwrap();
+    let dropped = ishikari::insert(Report, &mut tx).await.unwrap();
+    let batch = ishikari::insert_all([Report, Report], InsertOpts::new(), &mut tx)
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    tx.rollback().await.unwrap();
+    for id in std::iter::once(dropped.id).chain(batch.iter().map(|j| j.id)) {
+        assert!(
+            engine.job(id).await.unwrap().is_none(),
+            "job {id} was rolled back"
+        );
+    }
+
+    let mut tx = backend.pool().begin().await.unwrap();
+    let kept = ishikari::insert(Report, &mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    wait_for(&engine, kept.id, JobState::Completed).await;
+
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+/// A unique batch inserts a job once, though it names it twice.
+async fn a_unique_batch_skips_its_own_duplicates<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let opts = InsertOpts::new().queue("held").unique(Unique::new());
+    let first = ishikari::insert_all([Report, Report, Report], opts.clone(), backend.pool())
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1, "one of three identical unique jobs");
+    let again = ishikari::insert_all([Report], opts, backend.pool())
+        .await
+        .unwrap();
+    assert!(again.is_empty(), "already held");
+    h.finish().await;
+}
+
 scenarios!(
     a_job_completes_with_its_output,
     a_failing_job_is_retried_then_discarded,
@@ -1087,6 +1131,8 @@ scenarios!(
     a_retried_step_waits_again_for_its_upstream,
     two_resolvers_release_and_finish_what_was_left_behind_once,
     a_workflow_is_inserted_in_the_callers_transaction,
+    an_insert_is_kept_only_when_the_callers_transaction_commits,
+    a_unique_batch_skips_its_own_duplicates,
 );
 
 /// The point of a plain `Engine`: one type whichever backend it runs on, so a host can choose its
@@ -1109,4 +1155,47 @@ async fn engines_on_either_backend_are_one_type() {
     }
     pg.finish().await;
     lite.finish().await;
+}
+
+/// SQLite has no schemas: a job meant for one is refused, not put where no engine on that schema
+/// would run it.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_refuses_a_job_in_a_schema() {
+    let h = SqliteHarness::start().await.expect("SQLite needs no setup");
+    let backend = h.backend();
+    let opts = || InsertOpts::new().schema("jobs");
+    let one = ishikari::insert_with(Report, opts(), backend.pool()).await;
+    assert!(one.is_err(), "a schema on SQLite: {one:?}");
+    let all = ishikari::insert_all([Report], opts(), backend.pool()).await;
+    assert!(all.is_err(), "a schema on SQLite: {all:?}");
+    h.finish().await;
+}
+
+/// Inserts in a caller's transaction are `Send` futures on either database, as a worker's
+/// `perform` (spawned on the runtime) needs, whether the transaction is passed as `&mut *tx` (a
+/// connection) or `&mut tx`. Checked when this file compiles.
+#[allow(dead_code)]
+fn inserts_in_a_transaction_are_send(
+    pg: sqlx::PgPool,
+    #[cfg(feature = "sqlite")] lite: sqlx::SqlitePool,
+) {
+    fn send<T: Send>(_: T) {}
+    send(async move {
+        let mut tx = pg.begin().await.unwrap();
+        ishikari::insert(Report, &mut *tx).await.unwrap();
+        ishikari::insert_all([Report], InsertOpts::new(), &mut tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    });
+    #[cfg(feature = "sqlite")]
+    send(async move {
+        let mut tx = lite.begin().await.unwrap();
+        ishikari::insert(Report, &mut *tx).await.unwrap();
+        ishikari::insert_with(Report, InsertOpts::new(), &mut tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    });
 }

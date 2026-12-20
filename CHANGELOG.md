@@ -20,8 +20,13 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
   inserts into the transaction's database and doesn't apply an engine's schema. If your engine
   runs on a schema other than the connection's search path, name it:
   `ishikari::insert_with(job, InsertOpts::new().schema("jobs"), &mut *tx).await?.into_job()`.
-  Otherwise the job can land in tables on the search path that no engine reads. On SQLite, use
-  `<Sqlite as Backend>::insert_with(job, opts, &mut *tx)` (until `insert` takes either database).
+  Otherwise the job can land in tables on the search path that no engine reads.
+- `insert`, `insert_with` and `insert_all` take a connection or transaction of either database
+  (`A::Database: ishikari::JobDatabase`, sealed: Postgres, and SQLite with the feature), as
+  `Pipeline::run`, `Dag::run` and `Workflow::progress` do. Concrete call sites are unchanged; in
+  code generic over the database, pass `&mut tx` rather than `&mut *tx`. `Backend::insert_with`
+  is gone: use these. On SQLite, a job given a schema is refused (it has none) rather than put
+  where no engine on that schema would run it, and `insert_all` is all or none.
 - `Engine::storage` is gone. Keep the `Postgres` (or `Sqlite`) you started the engine with: it is
   `Clone`, and `Postgres::with_schema(..)` gives it the engine's schema for `Crons`, workflows and
   the job lookups.
