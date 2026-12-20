@@ -27,7 +27,7 @@
 //! # }
 //! ```
 
-use crate::Postgres;
+use crate::Backend;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, instrument};
@@ -40,13 +40,13 @@ use tracing::{debug, error, info, instrument};
 /// up to a specified limit. A failed database call is logged and retried on the next tick; it
 /// never stops the stager.
 #[derive(Debug)]
-pub struct Stager {
-    storage: Arc<Postgres>,
+pub struct Stager<B: Backend = crate::Postgres> {
+    storage: Arc<B>,
     interval: Duration,
     limit: i32,
 }
 
-impl Stager {
+impl<B: Backend> Stager<B> {
     /// Creates a new Stager instance.
     ///
     /// # Arguments
@@ -57,7 +57,7 @@ impl Stager {
     ///
     /// Panics if `interval` is zero.
     #[track_caller]
-    pub fn new(storage: Arc<Postgres>, interval: Duration, limit: i32) -> Self {
+    pub fn new(storage: Arc<B>, interval: Duration, limit: i32) -> Self {
         Self {
             storage,
             interval: crate::nonzero(interval, "the stager's interval"),
