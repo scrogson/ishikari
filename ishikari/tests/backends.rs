@@ -6,7 +6,7 @@ mod common;
 
 use common::{eventually, TestDb};
 use ishikari::prelude::*;
-use ishikari::{Backend, Engine, InsertOpts, JobState, Postgres, Queue, Unique};
+use ishikari::{Backend, Cron, Engine, InsertOpts, JobState, Postgres, Queue, Unique};
 use std::time::Duration;
 
 /// A fresh, migrated store of one backend, and how to look inside it.
@@ -328,6 +328,52 @@ async fn a_job_whose_node_stopped_is_rescued<H: Harness>() {
     h.finish().await;
 }
 
+/// The slots of the `tick` cron's jobs, in id order. Ids are scanned from 1 (each store is fresh),
+/// skipping gaps a unique insert that found its slot taken can leave.
+async fn tick_slots<B: Backend>(backend: &B) -> Vec<String> {
+    let mut slots = Vec::new();
+    for id in 1..=200 {
+        if let Some(job) = backend.job(id).await.unwrap() {
+            let meta = job.meta.unwrap_or_default();
+            if meta["cron"] == "tick" {
+                slots.push(meta["slot"].as_str().unwrap().to_string());
+            }
+        }
+    }
+    slots
+}
+
+async fn two_engines_insert_each_cron_slot_once<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    // No queue runs the jobs, so each slot's job stays to be counted.
+    let engine = |name: &str| {
+        Engine::builder(name)
+            .cron_interval(Duration::from_millis(100))
+            .cron_catch_up(Duration::from_secs(3))
+            .cron(Cron::new("tick", "* * * * * *", || Report).unwrap())
+            .start(h.backend())
+    };
+    let (a, b) = (engine("a"), engine("b"));
+    let backend = h.backend();
+
+    // The last 3 seconds' slots are caught up, then one a second follows.
+    eventually(
+        "cron slots are inserted",
+        Duration::from_secs(30),
+        || async { tick_slots(&backend).await.len() >= 5 },
+    )
+    .await;
+    let mut slots = tick_slots(&backend).await;
+    let count = slots.len();
+    slots.sort();
+    slots.dedup();
+    assert_eq!(slots.len(), count, "no slot twice");
+
+    a.shutdown(Duration::from_secs(1)).await;
+    b.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
 async fn finished_jobs_are_pruned_after_a_while<H: Harness>() {
     let Some(h) = H::start().await else { return };
     let backend = h.backend();
@@ -376,4 +422,5 @@ scenarios!(
     a_job_is_given_back_when_it_moved_on_without_its_run,
     a_job_whose_node_stopped_is_rescued,
     finished_jobs_are_pruned_after_a_while,
+    two_engines_insert_each_cron_slot_once,
 );

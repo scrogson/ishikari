@@ -733,19 +733,19 @@ async fn rescuer<B: Backend>(
 /// starting `catch_up` in the past. Each entry goes on from its last slot that is in, never
 /// further back than `catch_up`: older slots' jobs may have been pruned, and inserting them again
 /// would run them twice.
-pub(crate) async fn cron_task(
-    storage: Arc<Postgres>,
+pub(crate) async fn cron_task<S: crate::cron::CronStore>(
+    storage: Arc<S>,
     crons: Arc<Vec<Cron>>,
     every: Duration,
     catch_up: Duration,
 ) {
     let catch_up = chrono::Duration::from_std(catch_up).unwrap_or_default();
-    let mut checks = crate::cron::Checks::new(crons.to_vec(), &storage);
+    let mut checks = crate::cron::Checks::new(crons.to_vec());
     let mut interval = tokio::time::interval(every);
     loop {
         interval.tick().await;
         let now = chrono::Utc::now();
-        checks.run(&storage, now - catch_up, now).await;
+        checks.run(&*storage, now - catch_up, now).await;
     }
 }
 

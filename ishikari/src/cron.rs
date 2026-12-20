@@ -35,18 +35,54 @@ use sqlx::{PgConnection, PgPool};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::future::Future;
-use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 
-type InsertFn = Arc<
-    dyn Fn(
-            Arc<Postgres>,
-            InsertOpts,
-        ) -> Pin<Box<dyn Future<Output = Result<Inserted, sqlx::Error>> + Send>>
-        + Send
-        + Sync,
->;
+/// Makes an engine entry's job and serializes it as a row, which any backend can insert.
+type InsertFn = Arc<dyn Fn(&InsertOpts) -> Result<Row, sqlx::Error> + Send + Sync>;
+
+/// What the cron task needs of a backend: to insert an engine entry's job, and to read and insert
+/// the entries kept in the database.
+pub(crate) trait CronStore: Send + Sync + 'static {
+    /// Insert an engine entry's slot job.
+    fn insert_cron_row(
+        &self,
+        row: Row,
+    ) -> impl Future<Output = Result<Inserted, sqlx::Error>> + Send;
+
+    /// The entries kept in the database.
+    fn read_stored_crons(
+        &self,
+    ) -> impl Future<Output = Result<Vec<Result<StoredCron, UnreadableCron>>, sqlx::Error>> + Send;
+
+    /// Insert a stored entry's slot job; `None` when the entry is no longer as it was read.
+    fn insert_stored_slot(
+        &self,
+        cron: &StoredCron,
+        slot: DateTime<Utc>,
+    ) -> impl Future<Output = Result<Option<Inserted>, sqlx::Error>> + Send;
+}
+
+impl CronStore for Postgres {
+    async fn insert_cron_row(&self, row: Row) -> Result<Inserted, sqlx::Error> {
+        let mut conn = self.pool.acquire().await?;
+        insert_row(&mut conn, self.schema(), &row, None).await
+    }
+
+    async fn read_stored_crons(
+        &self,
+    ) -> Result<Vec<Result<StoredCron, UnreadableCron>>, sqlx::Error> {
+        Crons::of(self).read(Filter::All).await
+    }
+
+    async fn insert_stored_slot(
+        &self,
+        cron: &StoredCron,
+        slot: DateTime<Utc>,
+    ) -> Result<Option<Inserted>, sqlx::Error> {
+        cron.insert_slot(self, slot).await
+    }
+}
 
 /// A cron pattern, read in a timezone.
 #[derive(Clone)]
@@ -218,13 +254,7 @@ impl Cron {
     {
         let schedule = Schedule::parse(pattern)?;
         let make = Arc::new(make);
-        let insert: InsertFn = Arc::new(move |storage: Arc<Postgres>, opts: InsertOpts| {
-            let job = make();
-            Box::pin(async move {
-                let opts = opts.schema_or(storage.schema());
-                crate::insert_with(job, opts, &*storage.pool).await
-            })
-        });
+        let insert: InsertFn = Arc::new(move |opts: &InsertOpts| Row::new(&make(), opts));
         Ok(Cron {
             name: name.into(),
             schedule,
@@ -262,7 +292,17 @@ impl Cron {
         storage: Arc<Postgres>,
         slot: DateTime<Utc>,
     ) -> Result<Inserted, sqlx::Error> {
-        (self.insert)(storage, slot_opts(&self.name, slot)).await
+        self.insert_slot_in(&*storage, slot).await
+    }
+
+    /// [`insert_slot`](Cron::insert_slot) on any backend.
+    async fn insert_slot_in<S: CronStore>(
+        &self,
+        storage: &S,
+        slot: DateTime<Utc>,
+    ) -> Result<Inserted, sqlx::Error> {
+        let row = (self.insert)(&slot_opts(&self.name, slot))?;
+        storage.insert_cron_row(row).await
     }
 }
 
@@ -1100,14 +1140,14 @@ impl Entry<'_> {
     }
 
     /// The slot's job, inserted or found; `None` when the entry is no longer as it was read.
-    async fn insert_slot(
+    async fn insert_slot<S: CronStore>(
         &self,
-        storage: &Arc<Postgres>,
+        storage: &S,
         slot: DateTime<Utc>,
     ) -> Result<Option<Inserted>, sqlx::Error> {
         match self {
-            Entry::Engine(cron) => cron.insert_slot(storage.clone(), slot).await.map(Some),
-            Entry::Stored(cron) => cron.insert_slot(storage, slot).await,
+            Entry::Engine(cron) => cron.insert_slot_in(storage, slot).await.map(Some),
+            Entry::Stored(cron) => storage.insert_stored_slot(cron, slot).await,
         }
     }
 
@@ -1159,7 +1199,7 @@ impl Entry<'_> {
     /// Insert `slots`, in order, stopping at the first that fails or the entry no longer as it
     /// was read. Returns how many jobs were inserted (slots another node had inserted don't
     /// count) and how many slots are in.
-    async fn insert(&self, storage: &Arc<Postgres>, slots: &[DateTime<Utc>]) -> (usize, usize) {
+    async fn insert<S: CronStore>(&self, storage: &S, slots: &[DateTime<Utc>]) -> (usize, usize) {
         let name = self.name();
         let mut inserted = 0;
         for (done, slot) in slots.iter().copied().enumerate() {
@@ -1203,7 +1243,6 @@ struct Progress {
 /// is in.
 pub(crate) struct Checks {
     engine: Vec<Cron>,
-    stored: Crons,
     /// How far each entry is in.
     done: HashMap<Key, Progress>,
     /// The `until` of the last check that couldn't see the stored entries: the node's first, or
@@ -1223,10 +1262,9 @@ pub(crate) struct Checks {
 }
 
 impl Checks {
-    pub(crate) fn new(engine: Vec<Cron>, storage: &Postgres) -> Self {
+    pub(crate) fn new(engine: Vec<Cron>) -> Self {
         Self {
             engine,
-            stored: Crons::of(storage),
             done: HashMap::new(),
             unseen_through: None,
             last_read: Vec::new(),
@@ -1242,13 +1280,13 @@ impl Checks {
     /// tries it again. If the stored entries can't be read, those last read are tried (and owed
     /// what they can't insert: a slot's insert reads the entry's row), so a failed read is as an
     /// outage of the database is for the engine's own. Returns how many jobs were inserted.
-    pub(crate) async fn run(
+    pub(crate) async fn run<S: CronStore>(
         &mut self,
-        storage: &Arc<Postgres>,
+        storage: &S,
         floor: DateTime<Utc>,
         until: DateTime<Utc>,
     ) -> usize {
-        let read = self.read_stored().await;
+        let read = self.read_stored(storage).await;
         let unseen = read.is_none() || self.unseen_through.is_none();
         if let Some(stored) = read {
             self.last_read = stored;
@@ -1312,8 +1350,8 @@ impl Checks {
     }
 
     /// The stored entries that can be read; `None` if none could be read at all.
-    async fn read_stored(&mut self) -> Option<Vec<StoredCron>> {
-        let rows = match self.stored.read(Filter::All).await {
+    async fn read_stored<S: CronStore>(&mut self, storage: &S) -> Option<Vec<StoredCron>> {
+        let rows = match storage.read_stored_crons().await {
             Ok(rows) => rows,
             Err(e) => {
                 if !self.read_failed {
@@ -1501,17 +1539,17 @@ mod tests {
         };
         let yearly = CronEntry::new("chg", "0 0 1 1 *", &Tick).unwrap();
         db.crons.put(&yearly).await.unwrap();
-        let mut checks = Checks::new(vec![], &db.storage);
+        let mut checks = Checks::new(vec![]);
         let ahead = chrono::Duration::seconds(3);
         let catch_up = chrono::Duration::seconds(10);
         let until = Utc::now() + ahead;
-        checks.run(&db.storage, until - catch_up, until).await;
+        checks.run(&*db.storage, until - catch_up, until).await;
 
         let every_second = CronEntry::new("chg", "* * * * * *", &Tick).unwrap();
         let changed = db.crons.put(&every_second).await.unwrap();
         assert!(changed.updated_at() < until);
         let until = Utc::now() + ahead;
-        checks.run(&db.storage, until - catch_up, until).await;
+        checks.run(&*db.storage, until - catch_up, until).await;
 
         assert_eq!(
             db.slots("chg").await,
@@ -1536,12 +1574,12 @@ mod tests {
         let mut tx = db.admin.begin().await.unwrap();
         assert!(db.crons.delete_in(&mut tx, "a-held").await.unwrap());
 
-        let mut checks = Checks::new(vec![], &db.storage);
+        let mut checks = Checks::new(vec![]);
         let until = Utc::now() + chrono::Duration::seconds(2);
         let floor = until - chrono::Duration::seconds(10);
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            checks.run(&db.storage, floor, until),
+            checks.run(&*db.storage, floor, until),
         )
         .await
         .expect("the check waited on the held entry");
@@ -1550,7 +1588,7 @@ mod tests {
 
         // Rolled back: the held entry's slots are still due.
         tx.rollback().await.unwrap();
-        checks.run(&db.storage, floor, until).await;
+        checks.run(&*db.storage, floor, until).await;
         assert!(!db.slots("a-held").await.is_empty());
 
         db.finish().await;
@@ -1565,7 +1603,7 @@ mod tests {
         let hourly = Cron::new("h", "0 * * * *", || Tick)
             .unwrap()
             .catch_up(catch_up);
-        let mut checks = Checks::new(vec![hourly], &db.storage);
+        let mut checks = Checks::new(vec![hourly]);
         let window = chrono::Duration::hours(5);
         let refuse = |refused: bool| {
             let sql = if refused {
@@ -1593,7 +1631,7 @@ mod tests {
             if refused {
                 refuse(true).await;
             }
-            checks.run(&db.storage, until - window, until).await;
+            checks.run(&*db.storage, until - window, until).await;
             if refused {
                 refuse(false).await;
             }
@@ -1645,7 +1683,7 @@ mod tests {
     /// A check of `checks` through `until`, catching up five hours.
     async fn check(checks: &mut Checks, db: &Db, until: DateTime<Utc>) {
         checks
-            .run(&db.storage, until - chrono::Duration::hours(5), until)
+            .run(&*db.storage, until - chrono::Duration::hours(5), until)
             .await;
     }
 
@@ -1664,7 +1702,7 @@ mod tests {
             .unwrap()
             .catch_up(catch_up);
         db.crons.put(&entry).await.unwrap();
-        let mut checks = Checks::new(vec![], &db.storage);
+        let mut checks = Checks::new(vec![]);
         let rename =
             |from: &str, to: &str| format!("ALTER TABLE {s}.{from} RENAME TO {to}", s = db.schema);
         if read_first {
@@ -1747,7 +1785,7 @@ mod tests {
         let h0 = an_hour_ahead();
         let entry = CronEntry::new("gone", "0 * * * *", &Tick).unwrap();
         db.crons.put(&entry).await.unwrap();
-        let mut checks = Checks::new(vec![], &db.storage);
+        let mut checks = Checks::new(vec![]);
         check(&mut checks, &db, h0 - minutes(10)).await;
         // Unread, and deleted meanwhile.
         let sql = |sql: &str| sql.replace("{s}", &db.schema);
@@ -1792,7 +1830,7 @@ mod tests {
                 .unwrap()
                 .catch_up(catch_up);
             db.crons.put(&v0).await.unwrap();
-            let mut checks = Checks::new(vec![], &db.storage);
+            let mut checks = Checks::new(vec![]);
             check(&mut checks, &db, h0 - minutes(10)).await;
             let mut tx = db.admin.begin().await.unwrap();
             let v1 = db
@@ -1834,7 +1872,7 @@ mod tests {
                     db.crons.put(&entry).await.unwrap();
                     db.crons.pause("late").await.unwrap();
                 }
-                let mut checks = Checks::new(vec![], &db.storage);
+                let mut checks = Checks::new(vec![]);
                 check(&mut checks, &db, h0 - minutes(10)).await;
                 let mut tx = db.admin.begin().await.unwrap();
                 if resumed {
