@@ -125,18 +125,18 @@ impl Worker for Cancels {
     }
 }
 
-fn engine<B: Backend>(backend: B) -> Engine<B> {
+fn engine<B: Backend>(backend: B) -> Engine {
     Engine::builder("backends")
         .with_queue(Queue::builder("default").interval(Duration::from_millis(20)))
         .stager_interval(Duration::from_millis(20))
         .start(backend)
 }
 
-async fn state<B: Backend>(engine: &Engine<B>, id: i64) -> JobState {
+async fn state(engine: &Engine, id: i64) -> JobState {
     engine.job(id).await.unwrap().expect("the job").state
 }
 
-async fn wait_for<B: Backend>(engine: &Engine<B>, id: i64, want: JobState) {
+async fn wait_for(engine: &Engine, id: i64, want: JobState) {
     eventually(
         &format!("job {id} is {want:?}"),
         Duration::from_secs(10),
@@ -179,7 +179,7 @@ async fn a_scheduled_job_runs_when_it_is_due<H: Harness>() {
     let engine = engine(h.backend());
     let opts = InsertOpts::new().schedule_in(Duration::from_millis(1500));
     let id = engine
-        .insert_with(Report, opts, engine.storage().pool())
+        .insert_with(Report, opts)
         .await
         .unwrap()
         .into_job()
@@ -220,7 +220,7 @@ async fn a_waiting_job_can_be_cancelled_and_retried<H: Harness>() {
     let engine = engine(h.backend());
     let opts = InsertOpts::new().schedule_in(Duration::from_secs(3600));
     let id = engine
-        .insert_with(Report, opts, engine.storage().pool())
+        .insert_with(Report, opts)
         .await
         .unwrap()
         .into_job()
@@ -255,13 +255,13 @@ async fn a_paused_queue_keeps_its_jobs_until_resumed<H: Harness>() {
     let id = engine.insert(Report).await.unwrap().id;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(state(&engine, id).await, JobState::Available);
-    let paused = engine.storage().paused_queues().await.unwrap();
+    let paused = engine.paused_queues().await.unwrap();
     assert_eq!(paused.len(), 1);
     assert_eq!(paused[0].queue, "default");
 
     assert!(engine.resume_queue("default").await.unwrap());
     wait_for(&engine, id, JobState::Completed).await;
-    assert!(engine.storage().paused_queues().await.unwrap().is_empty());
+    assert!(engine.paused_queues().await.unwrap().is_empty());
     engine.shutdown(Duration::from_secs(1)).await;
     h.finish().await;
 }
@@ -792,3 +792,24 @@ scenarios!(
     a_finished_workflow_is_pruned_with_its_steps,
     two_engines_run_a_fan_in_once,
 );
+
+/// The point of a plain `Engine`: one type whichever backend it runs on, so a host can choose its
+/// backend at run time and keep engines of both in one place.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn engines_on_either_backend_are_one_type() {
+    let (Some(pg), Some(lite)) = (PostgresHarness::start().await, SqliteHarness::start().await)
+    else {
+        return;
+    };
+    let engines: Vec<Engine> = vec![engine(pg.backend()), engine(lite.backend())];
+    for engine in &engines {
+        let job = engine.insert(Report).await.unwrap();
+        wait_for(engine, job.id, JobState::Completed).await;
+    }
+    for engine in engines {
+        engine.shutdown(Duration::from_secs(1)).await;
+    }
+    pg.finish().await;
+    lite.finish().await;
+}

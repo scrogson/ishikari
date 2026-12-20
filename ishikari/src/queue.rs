@@ -36,10 +36,9 @@
 //! # }
 //! ```
 
+use crate::backend::Storage;
 use crate::cancellation::Cancellation;
-use crate::{
-    Backend, Backoff, CancelReason, Context, ErrorKind, Job, Postgres, State, Status, Worker,
-};
+use crate::{Backend, Backoff, CancelReason, Context, ErrorKind, Job, State, Status, Worker};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::FutureExt;
 use std::any::Any;
@@ -121,7 +120,7 @@ impl QueueBuilder {
     /// # Returns
     ///
     /// Returns a new `Queue` instance.
-    pub fn build<B: Backend>(self, storage: Arc<B>, state: State) -> Queue<B> {
+    pub fn build<B: Backend>(self, storage: Arc<B>, state: State) -> Queue {
         let node = crate::engine::default_node_name(self.name.as_str());
         let (_, stop) = watch::channel(None);
         self.build_on(storage, state, node.into(), stop, Arc::default())
@@ -129,14 +128,14 @@ impl QueueBuilder {
 
     /// Build the queue to run on `node` (the engine's node name), stopping when `stop` is set
     /// and claiming jobs whenever `wake` is notified.
-    pub(crate) fn build_on<B: Backend>(
+    pub(crate) fn build_on(
         self,
-        storage: Arc<B>,
+        storage: Arc<dyn Storage>,
         state: State,
         node: Arc<str>,
         stop: watch::Receiver<Option<Instant>>,
         wake: Arc<Notify>,
-    ) -> Queue<B> {
+    ) -> Queue {
         let concurrency = self.concurrency.unwrap_or(10);
         Queue {
             node,
@@ -165,14 +164,14 @@ impl QueueBuilder {
 /// * `state` - The shared state for job execution.
 /// * `storage` - The storage backend for job persistence.
 #[derive(Debug)]
-pub struct Queue<B: Backend = Postgres> {
+pub struct Queue {
     /// The node jobs are claimed for.
     pub node: Arc<str>,
     pub concurrency: u32,
     pub interval: Duration,
     pub name: QueueName,
     pub state: State,
-    pub storage: Arc<B>,
+    pub(crate) storage: Arc<dyn Storage>,
     /// Set to a deadline to stop the queue.
     stop: watch::Receiver<Option<Instant>>,
     /// Notified when jobs became available in the queue.
@@ -192,7 +191,7 @@ impl Queue {
     }
 }
 
-impl<B: Backend> Queue<B> {
+impl Queue {
     /// How often a queue started on its own (with [`start`](Queue::start)) records that its
     /// node is alive, so that no engine's rescuer takes its running jobs for lost. Defaults to 15
     /// seconds; keep it well under the `node_timeout` of the engines on the same schema. An
@@ -516,7 +515,7 @@ impl Outcome {
 
 /// Run one claimed job and record its outcome. A run that failed once told to stop for a
 /// shutdown is given back with the attempt refunded instead: it was interrupted.
-async fn run_job<B: Backend>(storage: Arc<B>, state: State, job: Job, cancellation: Cancellation) {
+async fn run_job(storage: Arc<dyn Storage>, state: State, job: Job, cancellation: Cancellation) {
     let outcome = run(&job, state, &cancellation).await;
     if let Outcome::Interrupted(_) = outcome {
         match storage.give_back(&[(job.id, job.claims)]).await {
@@ -696,7 +695,7 @@ const RECORD_FOR: Duration = Duration::from_secs(60);
 /// dropped. An outcome that still can't be written is replaced by an error saying so, retried
 /// the same way, so the job doesn't stay executing (holding its unique key and its workflow)
 /// while its node lives.
-async fn record<B: Backend>(storage: &B, job: &Job, outcome: &Outcome) {
+async fn record(storage: &dyn Storage, job: &Job, outcome: &Outcome) {
     let Err(e) = write(storage, job, outcome).await else {
         return;
     };
@@ -714,7 +713,7 @@ async fn record<B: Backend>(storage: &B, job: &Job, outcome: &Outcome) {
 
 /// Write the outcome, retrying a failed write with backoff for up to [`RECORD_FOR`]. The error
 /// of the last try when it never went through.
-async fn write<B: Backend>(storage: &B, job: &Job, outcome: &Outcome) -> Result<(), sqlx::Error> {
+async fn write(storage: &dyn Storage, job: &Job, outcome: &Outcome) -> Result<(), sqlx::Error> {
     let started = Instant::now();
     let mut delay = Duration::from_millis(100);
     loop {
