@@ -86,15 +86,16 @@ async fn engines_run_a_seconds_schedule_without_doubles_and_catch_up() {
     let (caught_up, distinct) = slots(&db).await;
     assert_eq!(caught_up, distinct, "no slot twice");
 
-    // Then about one per second, still never twice. One more, when the first count was taken
-    // before the last of the 3 seconds' slots (which may be 4) was in.
-    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    // Then one per second, still never twice, and none skipped. Counted by the slots' own
+    // times, not the test's clock, which a loaded machine stretches.
+    eventually("two more slots", Duration::from_secs(30), || async {
+        slots(&db).await.0 >= caught_up + 2
+    })
+    .await;
     let (count, distinct) = slots(&db).await;
     assert_eq!(count, distinct, "no slot twice");
-    assert!(
-        (caught_up + 1..=caught_up + 4).contains(&count),
-        "about 2 more slots in 2 s: {caught_up} then {count}"
-    );
+    let (slots, seconds) = span(&db).await;
+    assert_eq!(slots, seconds, "a slot every second, none skipped");
 
     a.shutdown(Duration::from_secs(1)).await;
     b.shutdown(Duration::from_secs(1)).await;
@@ -109,6 +110,16 @@ async fn span(db: &TestDb) -> (i64, i64) {
              coalesce(extract(epoch FROM max((meta->>'slot')::timestamptz) \
                                      - min((meta->>'slot')::timestamptz))::bigint + 1, 0) \
          FROM ishikari_jobs WHERE meta->>'cron' = 'tick'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+/// The latest `tick` slot inserted.
+async fn last_tick(db: &TestDb) -> Option<chrono::DateTime<Utc>> {
+    sqlx::query_scalar(
+        "SELECT max((meta->>'slot')::timestamptz) FROM ishikari_jobs WHERE meta->>'cron' = 'tick'",
     )
     .fetch_one(&db.pool)
     .await
@@ -149,11 +160,20 @@ async fn slots_that_failed_to_insert_are_inserted_on_a_later_tick() {
     let Some(db) = TestDb::new().await else {
         return;
     };
-    let engine = every_second(&db, Duration::from_secs(2));
-    eventually("the first slots", Duration::from_secs(30), || async {
-        span(&db).await.0 >= 2
-    })
+    // A refused slot is tried again while it's within the catch-up window (and given up after,
+    // as documented), so the window is well past the outage, which a loaded machine stretches
+    // (the ALTERs wait for locks, a check runs late).
+    let engine = every_second(&db, Duration::from_secs(30));
+    // The outage starts once the engine has caught up to the present: the slots it catches up
+    // on at start reach back to the window's edge, where one refused would age out.
+    let started = Utc::now();
+    eventually(
+        "caught up to the present",
+        Duration::from_secs(30),
+        || async { last_tick(&db).await.is_some_and(|last| last >= started) },
+    )
     .await;
+    let from = last_tick(&db).await.unwrap();
 
     // The database refuses cron jobs for a while.
     sqlx::query(
@@ -169,20 +189,25 @@ async fn slots_that_failed_to_insert_are_inserted_on_a_later_tick() {
         .await
         .unwrap();
 
-    // The refused slots are inserted once it accepts them again.
+    // The refused slots are inserted once it accepts them again: every second from before the
+    // outage through it, and on.
     eventually(
         "every slot through the outage is inserted",
         Duration::from_secs(30),
         || async {
-            let (slots, seconds) = span(&db).await;
-            let last: chrono::DateTime<Utc> = sqlx::query_scalar(
-                "SELECT max((meta->>'slot')::timestamptz) FROM ishikari_jobs \
-                 WHERE meta->>'cron' = 'tick'",
+            let last = last_tick(&db).await.unwrap();
+            let missing: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM generate_series($1::timestamptz, $2::timestamptz, \
+                 interval '1 second') AS slot \
+                 WHERE NOT EXISTS (SELECT 1 FROM ishikari_jobs \
+                     WHERE meta->>'cron' = 'tick' AND (meta->>'slot')::timestamptz = slot)",
             )
+            .bind(from)
+            .bind(last)
             .fetch_one(&db.pool)
             .await
             .unwrap();
-            slots == seconds && last > refused_until
+            missing == 0 && last > refused_until
         },
     )
     .await;
@@ -460,18 +485,33 @@ async fn an_entry_named_as_a_static_cron_is_ignored() {
     let Some(db) = TestDb::new().await else {
         return;
     };
-    let statik = Cron::new("same", "* * * * * *", || Ping { n: 1 }).unwrap();
+    // The engine's own `same` won't fall due for months, so any job named `same` is the stored
+    // entry's: it runs every second unless it's ignored. (Were both every second, the engine's
+    // own would insert each slot first and hide the stored one's.)
+    let statik = Cron::new("same", "0 0 1 1 *", || Ping { n: 1 }).unwrap();
     let engine = engine_with("dyn", db.pool.clone(), vec![statik]);
-    Crons::new(db.pool.clone())
-        .put(&every_second_ping("same", 2))
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
-    let slots = pings(&db, "same").await;
-    assert!(slots.len() >= 2);
-    assert!(
-        slots.iter().all(|(_, n)| *n == 1),
-        "only the engine's own cron: {slots:?}"
+    let crons = Crons::new(db.pool.clone());
+    let put = crons.put(&every_second_ping("same", 2)).await.unwrap();
+    // A witness put with it: once a slot of its after both puts is in, the engine has read the
+    // stored entries since, and `same` with them.
+    crons.put(&every_second_ping("witness", 3)).await.unwrap();
+    eventually(
+        "the witness's slots after the put",
+        Duration::from_secs(30),
+        || async {
+            pings(&db, "witness")
+                .await
+                .iter()
+                .filter(|(slot, _)| *slot > put.updated_at())
+                .count()
+                >= 2
+        },
+    )
+    .await;
+    assert_eq!(
+        pings(&db, "same").await,
+        vec![],
+        "the stored entry named as the engine's own inserts nothing"
     );
 
     engine.shutdown(Duration::from_secs(1)).await;
