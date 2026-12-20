@@ -514,7 +514,7 @@ impl Engine {
     /// To insert a job in your own transaction, so it exists only if the transaction commits,
     /// use [`insert`](crate::insert) or [`insert_with`](crate::insert_with) with the
     /// transaction: those insert into the transaction's database.
-    pub fn insert<J>(&self, job: J) -> BoxFuture<'_, Result<Job, sqlx::Error>>
+    pub fn insert<J>(&self, job: J) -> BoxFuture<'static, Result<Job, sqlx::Error>>
     where
         J: Debug + Serialize + Worker + Send + Sync + 'static,
     {
@@ -528,12 +528,13 @@ impl Engine {
         &self,
         job: J,
         opts: InsertOpts,
-    ) -> BoxFuture<'_, Result<Inserted, sqlx::Error>>
+    ) -> BoxFuture<'static, Result<Inserted, sqlx::Error>>
     where
         J: Debug + Serialize + Worker + Send + Sync + 'static,
     {
-        let row = Row::new(&job, &opts);
-        Box::pin(async move { self.storage.insert_row(row?, opts.schema).await })
+        // The future owns its storage, so it needn't borrow the engine.
+        let (row, storage) = (Row::new(&job, &opts), self.storage.clone());
+        Box::pin(async move { storage.insert_row(row?, opts.schema).await })
     }
 }
 

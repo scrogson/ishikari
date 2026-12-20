@@ -63,6 +63,7 @@ impl Stager {
     }
 
     /// A stager on the engine's erased storage.
+    #[track_caller]
     pub(crate) fn on(storage: Arc<dyn Storage>, interval: Duration, limit: i32) -> Self {
         Self {
             storage,

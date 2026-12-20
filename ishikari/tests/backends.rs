@@ -798,10 +798,11 @@ scenarios!(
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn engines_on_either_backend_are_one_type() {
-    let (Some(pg), Some(lite)) = (PostgresHarness::start().await, SqliteHarness::start().await)
-    else {
+    // Postgres first: when its tests are switched off, no SQLite file is left behind.
+    let Some(pg) = PostgresHarness::start().await else {
         return;
     };
+    let lite = SqliteHarness::start().await.expect("SQLite needs no setup");
     let engines: Vec<Engine> = vec![engine(pg.backend()), engine(lite.backend())];
     for engine in &engines {
         let job = engine.insert(Report).await.unwrap();

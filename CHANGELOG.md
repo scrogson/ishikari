@@ -15,11 +15,16 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
 - `Engine`, `Queue` and `Stager` take no type parameter: an engine is one type whichever backend
   it was started on (`EngineBuilder::start` takes any backend). `Queue::storage` is no longer
   public.
-- `Engine::insert_tx` and `Engine::storage` are gone, and `Engine::insert_with` takes no
-  connection: the engine inserts on its own pool. To insert in your own transaction, use
-  `ishikari::insert(job, &mut *tx)` / `insert_with`, which insert into the transaction's database
-  and don't apply an engine's schema: on a schema other than the connection's search path, pass
-  `InsertOpts::new().schema(..)`.
+- `Engine::insert_tx` is gone, and `Engine::insert_with` takes no connection: the engine inserts
+  on its own pool. To insert in your own transaction, use `ishikari::insert(job, &mut *tx)`, which
+  inserts into the transaction's database and doesn't apply an engine's schema. If your engine
+  runs on a schema other than the connection's search path, name it:
+  `ishikari::insert_with(job, InsertOpts::new().schema("jobs"), &mut *tx).await?.into_job()`.
+  Otherwise the job can land in tables on the search path that no engine reads. On SQLite, use
+  `<Sqlite as Backend>::insert_with(job, opts, &mut *tx)` (until `insert` takes either database).
+- `Engine::storage` is gone. Keep the `Postgres` (or `Sqlite`) you started the engine with: it is
+  `Clone`, and `Postgres::with_schema(..)` gives it the engine's schema for `Crons`, workflows and
+  the job lookups.
 
 ### Added
 

@@ -14,8 +14,8 @@ type Wakes = HashMap<String, Arc<Notify>>;
 type MovedOn = Vec<(i64, i64, bool)>;
 
 /// Where an engine keeps its jobs: the statements the engine, its queues and its background
-/// tasks run against them. It is generic over the database rather than a trait object: a job
-/// inserted in the caller's transaction takes that transaction, whose type is the database's.
+/// tasks run against them. [`EngineBuilder::start`](crate::EngineBuilder::start) takes any
+/// backend, and the [`Engine`](crate::Engine) it returns is one type whichever it was.
 ///
 /// Every method that returns a future returns one that is `Send`, as the engine runs them on
 /// spawned tasks.
