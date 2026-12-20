@@ -171,7 +171,7 @@ async fn a_failing_job_is_retried_then_discarded<H: Harness>() {
 async fn a_scheduled_job_runs_when_it_is_due<H: Harness>() {
     let Some(h) = H::start().await else { return };
     let engine = engine(h.backend());
-    let opts = InsertOpts::new().schedule_in(Duration::from_millis(400));
+    let opts = InsertOpts::new().schedule_in(Duration::from_millis(1500));
     let id = engine
         .insert_with(Report, opts, engine.storage().pool())
         .await
