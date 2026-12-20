@@ -1046,6 +1046,196 @@ async fn deadline(scenario: impl std::future::Future<Output = ()>) {
     }
 }
 
+/// The slots of the stored cron `name`'s jobs, in id order (see `tick_slots`).
+async fn stored_slots<B: Backend>(backend: &B, name: &str) -> Vec<String> {
+    let (mut slots, mut missing, mut id) = (Vec::new(), 0, 1);
+    while missing < 50 {
+        match backend.job(id).await.unwrap() {
+            Some(job) => {
+                missing = 0;
+                let meta = job.meta.unwrap_or_default();
+                if meta["cron"] == name {
+                    slots.push(meta["slot"].as_str().unwrap().to_string());
+                }
+            }
+            None => missing += 1,
+        }
+        id += 1;
+    }
+    slots
+}
+
+/// An engine that runs no queue, so each cron slot's job stays to be counted, and checks the
+/// stored entries every 100ms.
+fn cron_engine<B: Backend>(backend: B) -> Engine {
+    Engine::builder("crons")
+        .cron_interval(Duration::from_millis(100))
+        .cron_catch_up(Duration::from_secs(3))
+        .start(backend)
+}
+
+fn every_second(name: &str) -> ishikari::CronEntry {
+    ishikari::CronEntry::new(name, "* * * * * *", &Report).unwrap()
+}
+
+fn all_after(slots: &[String], at: chrono::DateTime<chrono::Utc>) -> bool {
+    slots
+        .iter()
+        .all(|slot| slot.parse::<chrono::DateTime<chrono::Utc>>().unwrap() > at)
+}
+
+/// How long to watch that an entry inserts no more slots: several of its (one a second).
+const QUIET: Duration = Duration::from_millis(2500);
+
+async fn a_stored_cron_put_while_engines_run_inserts_its_slots<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = cron_engine(h.backend());
+    let backend = h.backend();
+    let crons = ishikari::Crons::of(&backend);
+    let put = crons.put(&every_second("stored")).await.unwrap();
+    eventually(
+        "stored cron slots are inserted",
+        Duration::from_secs(30),
+        || async { stored_slots(&backend, "stored").await.len() >= 3 },
+    )
+    .await;
+    let mut slots = stored_slots(&backend, "stored").await;
+    assert!(
+        all_after(&slots, put.updated_at()),
+        "no slot from before the put"
+    );
+    let count = slots.len();
+    slots.sort();
+    slots.dedup();
+    assert_eq!(slots.len(), count, "no slot twice");
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_deleted_stored_cron_inserts_no_more_slots<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = cron_engine(h.backend());
+    let backend = h.backend();
+    let crons = ishikari::Crons::of(&backend);
+    crons.put(&every_second("stored")).await.unwrap();
+    eventually(
+        "a stored cron slot is inserted",
+        Duration::from_secs(30),
+        || async { !stored_slots(&backend, "stored").await.is_empty() },
+    )
+    .await;
+    assert!(crons.delete("stored").await.unwrap());
+    let count = stored_slots(&backend, "stored").await.len();
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(stored_slots(&backend, "stored").await.len(), count);
+    assert!(!crons.delete("stored").await.unwrap(), "already deleted");
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_paused_stored_cron_inserts_nothing_until_resumed<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = cron_engine(h.backend());
+    let backend = h.backend();
+    let crons = ishikari::Crons::of(&backend);
+    crons.put(&every_second("stored")).await.unwrap();
+    eventually(
+        "a stored cron slot is inserted",
+        Duration::from_secs(30),
+        || async { !stored_slots(&backend, "stored").await.is_empty() },
+    )
+    .await;
+    assert!(crons.pause("stored").await.unwrap());
+    assert!(crons.get("stored").await.unwrap().unwrap().paused());
+    let before = stored_slots(&backend, "stored").await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(stored_slots(&backend, "stored").await, before);
+
+    assert!(crons.resume("stored").await.unwrap());
+    let resumed = crons.get("stored").await.unwrap().unwrap();
+    assert!(!resumed.paused());
+    eventually(
+        "the resumed cron inserts slots again",
+        Duration::from_secs(30),
+        || async { stored_slots(&backend, "stored").await.len() > before.len() },
+    )
+    .await;
+    // None of those while it was paused is caught up.
+    let slots = stored_slots(&backend, "stored").await;
+    assert!(all_after(&slots[before.len()..], resumed.updated_at()));
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_stored_cron_changes_only_when_put_differently<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let crons = ishikari::Crons::of(&backend);
+    let put = |entry: ishikari::CronEntry| {
+        let crons = crons.clone();
+        async move { crons.put(&entry).await.unwrap() }
+    };
+    let first = put(every_second("tenant-a:digest")).await;
+    let again = put(every_second("tenant-a:digest")).await;
+    assert_eq!(again.updated_at(), first.updated_at(), "nothing changed");
+    assert_eq!(again.inserted_at(), first.inserted_at());
+
+    let changed = put(every_second("tenant-a:digest")
+        .queue("reports")
+        .tag("daily"))
+    .await;
+    assert!(changed.updated_at() > first.updated_at());
+    assert_eq!(changed.inserted_at(), first.inserted_at());
+    assert_eq!(
+        (changed.queue(), changed.tags()),
+        ("reports", &["daily".to_string()][..])
+    );
+
+    assert!(crons.pause("tenant-a:digest").await.unwrap());
+    let paused = crons.get("tenant-a:digest").await.unwrap().unwrap();
+    assert!(paused.updated_at() > changed.updated_at());
+    assert!(!crons.pause("missing").await.unwrap());
+    let kept = put(every_second("tenant-a:digest")
+        .queue("reports")
+        .tag("daily"))
+    .await;
+    assert!(kept.paused(), "a paused entry stays paused");
+    assert_eq!(kept.updated_at(), paused.updated_at());
+
+    put(every_second("Tenant-A:other")).await;
+    put(every_second("tenant-b:digest")).await;
+    let names: Vec<_> = crons
+        .list_by_prefix("tenant-a:")
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.name().to_string())
+        .collect();
+    assert_eq!(names, ["tenant-a:digest"]);
+    h.finish().await;
+}
+
+async fn a_stored_cron_is_put_and_deleted_in_the_callers_transaction<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let crons = ishikari::Crons::of(&backend);
+    let mut tx = backend.pool().begin().await.unwrap();
+    crons.put_in(&mut tx, &every_second("owned")).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert!(crons.get("owned").await.unwrap().is_none(), "rolled back");
+
+    let mut tx = backend.pool().begin().await.unwrap();
+    crons.put_in(&mut tx, &every_second("owned")).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(crons.get("owned").await.unwrap().is_some());
+
+    let mut tx = backend.pool().begin().await.unwrap();
+    assert!(crons.delete_in(&mut tx, "owned").await.unwrap());
+    tx.commit().await.unwrap();
+    assert!(crons.get("owned").await.unwrap().is_none());
+    h.finish().await;
+}
+
 macro_rules! scenarios {
     ($($name:ident),* $(,)?) => {
         mod postgres {
@@ -1119,6 +1309,11 @@ scenarios!(
     a_job_whose_node_stopped_is_rescued,
     finished_jobs_are_pruned_after_a_while,
     two_engines_insert_each_cron_slot_once,
+    a_stored_cron_put_while_engines_run_inserts_its_slots,
+    a_deleted_stored_cron_inserts_no_more_slots,
+    a_paused_stored_cron_inserts_nothing_until_resumed,
+    a_stored_cron_changes_only_when_put_differently,
+    a_stored_cron_is_put_and_deleted_in_the_callers_transaction,
     a_pipeline_runs_its_steps_in_order,
     a_dag_step_runs_only_after_both_its_upstreams,
     a_discarded_step_cancels_its_dependents_and_fails_the_workflow,

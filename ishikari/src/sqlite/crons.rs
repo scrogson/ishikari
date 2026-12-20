@@ -1,5 +1,5 @@
-//! Cron entries kept in SQLite: [`Crons<Sqlite>`](crate::Crons), and the cron task's reads and
-//! slot inserts of them.
+//! Cron entries kept in SQLite: the statements of [`Crons`](crate::Crons) (in `Store` for
+//! `sqlx::Sqlite`), and the cron task's reads and slot inserts of them.
 //!
 //! The statements are Postgres's (`cron.rs`), in SQLite's terms. `updated_at` is the entry's
 //! version, which a slot insert checks: each change moves it on by at least a microsecond, so two
@@ -8,7 +8,7 @@
 //! delete or pause can't come between the check and the insert, and none commits a slot after.
 
 use super::{from_us, insert_row, json_text, now_us, us, Sqlite};
-use crate::cron::{readable, CronRow, CronStore, Filter};
+use crate::cron::{CronRow, CronStore, Filter, ReadCrons};
 use crate::{CronEntry, Crons, Inserted, StoredCron, UnreadableCron};
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::SqliteRow;
@@ -81,221 +81,149 @@ fn stored(row: &SqliteRow) -> Result<StoredCron, sqlx::Error> {
         .map_err(|u| sqlx::Error::Decode(Box::new(u.into_error())))
 }
 
-impl Crons<Sqlite> {
-    /// Keep `entry`, replacing the one of its name; as on Postgres. Putting an entry as it
-    /// already is changes nothing. A paused entry stays paused.
-    pub async fn put(&self, entry: &CronEntry) -> Result<StoredCron, sqlx::Error> {
-        let mut conn = self.storage.pool().acquire().await?;
-        self.put_in(&mut conn, entry).await
+/// Refuse a schema: SQLite has none.
+fn no_schema(schema: Option<&str>) -> Result<(), sqlx::Error> {
+    match schema {
+        Some(schema) => Err(sqlx::Error::Configuration(
+            format!(
+                "SQLite has no schemas, so cron entries can't be kept in {schema:?}: use a \
+                 database file of its own"
+            )
+            .into(),
+        )),
+        None => Ok(()),
     }
+}
 
-    /// `put` in the caller's transaction (`&mut tx`), so the entry is kept or not with the
-    /// caller's own rows. While it's open, no node inserts any slot (SQLite has one writer).
-    pub async fn put_in(
-        &self,
-        conn: &mut SqliteConnection,
-        entry: &CronEntry,
-    ) -> Result<StoredCron, sqlx::Error> {
-        let set = PUT.map(|c| format!("{c} = excluded.{c}")).join(", ");
-        let changed = PUT
-            .map(|c| format!("c.{c} IS NOT excluded.{c}"))
-            .join(" OR ");
-        // One statement that always updates the row, so it's returned, moving `updated_at` only
-        // on a change.
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO ishikari_crons AS c (name, pattern, timezone, worker, args, queue, \
-                 priority, max_attempts, tags, catch_up, inserted_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11) \
-             ON CONFLICT (name) DO UPDATE SET {set}, \
-                 updated_at = CASE WHEN {changed} \
-                     THEN max(excluded.updated_at, c.updated_at + 1) ELSE c.updated_at END \
-             RETURNING {COLUMNS}"
-        )))
-        .bind(&entry.name)
-        .bind(&entry.schedule.pattern)
-        .bind(entry.schedule.timezone.name())
-        .bind(entry.worker)
-        .bind(json_text(&entry.args)?)
-        .bind(&entry.queue)
-        .bind(entry.priority)
-        .bind(entry.max_attempts)
-        .bind(json_text(&entry.tags)?)
-        .bind(entry.catch_up.as_str())
-        .bind(now_us())
-        .fetch_one(&mut *conn)
-        .await?;
-        stored(&row)
-    }
+/// Keep `entry`, replacing the one of its name (`Crons::put`): one statement that always
+/// updates the row, so it's returned, moving `updated_at` only on a change.
+pub(super) async fn put(
+    conn: &mut SqliteConnection,
+    schema: Option<&str>,
+    entry: &CronEntry,
+) -> Result<StoredCron, sqlx::Error> {
+    no_schema(schema)?;
+    let set = PUT.map(|c| format!("{c} = excluded.{c}")).join(", ");
+    let changed = PUT
+        .map(|c| format!("c.{c} IS NOT excluded.{c}"))
+        .join(" OR ");
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO ishikari_crons AS c (name, pattern, timezone, worker, args, queue, \
+             priority, max_attempts, tags, catch_up, inserted_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11) \
+         ON CONFLICT (name) DO UPDATE SET {set}, \
+             updated_at = CASE WHEN {changed} \
+                 THEN max(excluded.updated_at, c.updated_at + 1) ELSE c.updated_at END \
+         RETURNING {COLUMNS}"
+    )))
+    .bind(&entry.name)
+    .bind(&entry.schedule.pattern)
+    .bind(entry.schedule.timezone.name())
+    .bind(entry.worker)
+    .bind(json_text(&entry.args)?)
+    .bind(&entry.queue)
+    .bind(entry.priority)
+    .bind(entry.max_attempts)
+    .bind(json_text(&entry.tags)?)
+    .bind(entry.catch_up.as_str())
+    .bind(now_us())
+    .fetch_one(&mut *conn)
+    .await?;
+    stored(&row)
+}
 
-    /// Delete the entry `name`: whether there was one. Once this returns, no node inserts
-    /// another of its slots (a job already inserted still runs).
-    pub async fn delete(&self, name: &str) -> Result<bool, sqlx::Error> {
-        let mut conn = self.storage.pool().acquire().await?;
-        self.delete_in(&mut conn, name).await
-    }
-
-    /// `delete` in the caller's transaction (`&mut tx`). Once it commits, no node inserts
-    /// another of the entry's slots; if it rolls back, those still due are inserted.
-    pub async fn delete_in(
-        &self,
-        conn: &mut SqliteConnection,
-        name: &str,
-    ) -> Result<bool, sqlx::Error> {
-        let deleted = sqlx::query("DELETE FROM ishikari_crons WHERE name = ?1")
-            .bind(name)
-            .execute(conn)
-            .await?;
-        Ok(deleted.rows_affected() > 0)
-    }
-
-    /// Pause the entry `name`: whether there is one. Once this returns, no node inserts another
-    /// of its slots until it's resumed. Pausing a paused entry changes nothing.
-    pub async fn pause(&self, name: &str) -> Result<bool, sqlx::Error> {
-        let mut conn = self.storage.pool().acquire().await?;
-        self.set_paused(&mut conn, name, true).await
-    }
-
-    /// `pause` in the caller's transaction (`&mut tx`).
-    pub async fn pause_in(
-        &self,
-        conn: &mut SqliteConnection,
-        name: &str,
-    ) -> Result<bool, sqlx::Error> {
-        self.set_paused(conn, name, true).await
-    }
-
-    /// Resume the entry `name`: whether there is one. It runs from now, as if it had just been
-    /// put: none of the slots while it was paused is caught up.
-    pub async fn resume(&self, name: &str) -> Result<bool, sqlx::Error> {
-        let mut conn = self.storage.pool().acquire().await?;
-        self.set_paused(&mut conn, name, false).await
-    }
-
-    /// `resume` in the caller's transaction (`&mut tx`).
-    pub async fn resume_in(
-        &self,
-        conn: &mut SqliteConnection,
-        name: &str,
-    ) -> Result<bool, sqlx::Error> {
-        self.set_paused(conn, name, false).await
-    }
-
-    /// Pause or resume: a new `updated_at` on a change, so a slot read before it isn't inserted
-    /// and none from before it is caught up.
-    async fn set_paused(
-        &self,
-        conn: &mut SqliteConnection,
-        name: &str,
-        paused: bool,
-    ) -> Result<bool, sqlx::Error> {
-        let updated = sqlx::query(
-            "UPDATE ishikari_crons SET paused = ?2, \
-                 updated_at = CASE WHEN paused <> ?2 THEN max(?3, updated_at + 1) \
-                     ELSE updated_at END \
-             WHERE name = ?1",
-        )
+pub(super) async fn delete(
+    conn: &mut SqliteConnection,
+    schema: Option<&str>,
+    name: &str,
+) -> Result<bool, sqlx::Error> {
+    no_schema(schema)?;
+    let deleted = sqlx::query("DELETE FROM ishikari_crons WHERE name = ?1")
         .bind(name)
-        .bind(paused)
-        .bind(now_us())
         .execute(conn)
         .await?;
-        Ok(updated.rows_affected() > 0)
-    }
+    Ok(deleted.rows_affected() > 0)
+}
 
-    /// Insert the job of the entry `name` now, outside its schedule; as on Postgres. `None` if
-    /// there's no such entry.
-    pub async fn run_now(&self, name: &str) -> Result<Option<Inserted>, sqlx::Error> {
-        let mut tx = self.storage.write_tx().await?;
-        let inserted = self.run_now_in(&mut tx, name).await?;
-        tx.commit().await?;
-        Ok(inserted)
-    }
+/// Pause or resume: a new `updated_at` on a change, so a slot read before it isn't inserted
+/// and none from before it is caught up.
+pub(super) async fn set_paused(
+    conn: &mut SqliteConnection,
+    schema: Option<&str>,
+    name: &str,
+    paused: bool,
+) -> Result<bool, sqlx::Error> {
+    no_schema(schema)?;
+    let updated = sqlx::query(
+        "UPDATE ishikari_crons SET paused = ?2, \
+             updated_at = CASE WHEN paused <> ?2 THEN max(?3, updated_at + 1) \
+                 ELSE updated_at END \
+         WHERE name = ?1",
+    )
+    .bind(name)
+    .bind(paused)
+    .bind(now_us())
+    .execute(conn)
+    .await?;
+    Ok(updated.rows_affected() > 0)
+}
 
-    /// `run_now` in the caller's transaction (`&mut tx`).
-    pub async fn run_now_in(
-        &self,
-        conn: &mut SqliteConnection,
-        name: &str,
-    ) -> Result<Option<Inserted>, sqlx::Error> {
-        // As stored, read or not: the job doesn't need the pattern.
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM ishikari_crons WHERE name = ?1"
-        )))
-        .bind(name)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let row = cron_row(&row).map_err(|u| sqlx::Error::Decode(Box::new(u.into_error())))?;
-        let now = Utc::now();
-        let mut opts = crate::InsertOpts::new()
-            .priority(row.priority)
-            .meta(serde_json::json!({"cron": row.name, "slot": now.to_rfc3339(), "run_now": true}));
-        for tag in row.tags {
-            opts = opts.tag(tag);
-        }
-        let job =
-            crate::insert::Row::stored(row.worker, row.args, row.queue, row.max_attempts, &opts);
-        insert_row(conn, &job).await.map(Some)
+/// Insert the job of the entry `name` now, outside its schedule (`Crons::run_now`).
+pub(super) async fn run_now(
+    conn: &mut SqliteConnection,
+    schema: Option<&str>,
+    name: &str,
+) -> Result<Option<Inserted>, sqlx::Error> {
+    no_schema(schema)?;
+    // As stored, read or not: the job doesn't need the pattern.
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM ishikari_crons WHERE name = ?1"
+    )))
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let row = cron_row(&row).map_err(|u| sqlx::Error::Decode(Box::new(u.into_error())))?;
+    let now = Utc::now();
+    let mut opts = crate::InsertOpts::new()
+        .priority(row.priority)
+        .meta(serde_json::json!({"cron": row.name, "slot": now.to_rfc3339(), "run_now": true}));
+    for tag in row.tags {
+        opts = opts.tag(tag);
     }
+    let job = crate::insert::Row::stored(row.worker, row.args, row.queue, row.max_attempts, &opts);
+    insert_row(conn, &job).await.map(Some)
+}
 
-    /// The entry `name`, if there is one (and it can be read).
-    pub async fn get(&self, name: &str) -> Result<Option<StoredCron>, sqlx::Error> {
-        Ok(self
-            .read(Filter::Name(name))
-            .await?
-            .into_iter()
-            .find_map(Result::ok))
-    }
-
-    /// Every entry, by name. One that can't be read (edited by hand) is left out, with a
-    /// warning.
-    pub async fn list(&self) -> Result<Vec<StoredCron>, sqlx::Error> {
-        Ok(readable(self.read(Filter::All).await?))
-    }
-
-    /// The entries whose name starts with `prefix` (case-sensitive), by name.
-    pub async fn list_by_prefix(&self, prefix: &str) -> Result<Vec<StoredCron>, sqlx::Error> {
-        Ok(readable(self.read(Filter::Prefix(prefix)).await?))
-    }
-
-    /// The entries tagged `tag`, by name.
-    pub async fn list_by_tag(&self, tag: &str) -> Result<Vec<StoredCron>, sqlx::Error> {
-        Ok(readable(self.read(Filter::Tag(tag)).await?))
-    }
-
-    /// Every entry, by name, with those that can't be read (edited by hand) as errors.
-    pub async fn list_all(&self) -> Result<Vec<Result<StoredCron, UnreadableCron>>, sqlx::Error> {
-        self.read(Filter::All).await
-    }
-
-    /// The entries `filter` picks, by name, each read or not.
-    async fn read(
-        &self,
-        filter: Filter<'_>,
-    ) -> Result<Vec<Result<StoredCron, UnreadableCron>>, sqlx::Error> {
-        // Not `LIKE` for a prefix: SQLite's ignores ASCII case.
-        let (clause, value) = match filter {
-            Filter::All => ("?1 IS NULL", None),
-            Filter::Name(name) => ("name = ?1", Some(name)),
-            Filter::Prefix(prefix) => ("substr(name, 1, length(?1)) = ?1", Some(prefix)),
-            Filter::Tag(tag) => (
-                "EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?1)",
-                Some(tag),
-            ),
-        };
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM ishikari_crons WHERE {clause} ORDER BY name"
-        )))
-        .bind(value)
-        .fetch_all(self.storage.pool())
-        .await?;
-        Ok(rows
-            .iter()
-            .map(|row| cron_row(row).and_then(CronRow::read))
-            .collect())
-    }
+/// The entries `filter` picks, by name, each read or not.
+pub(super) async fn read(
+    conn: &mut SqliteConnection,
+    schema: Option<&str>,
+    filter: Filter<'_>,
+) -> ReadCrons {
+    no_schema(schema)?;
+    // Not `LIKE` for a prefix: SQLite's ignores ASCII case.
+    let (clause, value) = match filter {
+        Filter::All => ("?1 IS NULL", None),
+        Filter::Name(name) => ("name = ?1", Some(name)),
+        Filter::Prefix(prefix) => ("substr(name, 1, length(?1)) = ?1", Some(prefix)),
+        Filter::Tag(tag) => (
+            "EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?1)",
+            Some(tag),
+        ),
+    };
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM ishikari_crons WHERE {clause} ORDER BY name"
+    )))
+    .bind(value)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| cron_row(row).and_then(CronRow::read))
+        .collect())
 }
 
 impl CronStore for Sqlite {
@@ -391,7 +319,7 @@ mod tests {
         let (sqlite, path) = open().await;
         let crons = Crons::of(&sqlite);
         let slot = "2030-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        type Change = fn(&Crons<Sqlite>) -> futures::future::BoxFuture<'_, ()>;
+        type Change = fn(&Crons) -> futures::future::BoxFuture<'_, ()>;
         let changes: [(&str, Change); 3] = [
             ("deleted", |c| {
                 Box::pin(async { assert!(c.delete("e").await.unwrap()) })
