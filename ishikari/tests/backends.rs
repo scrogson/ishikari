@@ -611,6 +611,73 @@ async fn a_finished_workflow_is_pruned_with_its_jobs<H: Harness>() {
     h.finish().await;
 }
 
+#[ishikari::job]
+#[derive(Clone)]
+struct Once;
+
+#[ishikari::worker(max_attempts = 1)]
+impl Worker for Once {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        Complete::default().into()
+    }
+}
+
+async fn the_resolver_ends_what_a_rescued_and_discarded_step_left_behind<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    // No queues: the test claims the first step itself, as a node that then stops.
+    let engine = Engine::builder("resolving")
+        .resolver_interval(Duration::from_millis(50))
+        .start(h.backend());
+    let workflow = Pipeline::new("left behind")
+        .step(Once)
+        .step(Report)
+        .step(Report)
+        .run_on::<H::B, _>(backend.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .claim("default", "lost-node", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let timeout = Duration::from_secs(30);
+    assert_eq!(
+        backend
+            .rescue(Duration::from_millis(20), timeout)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // Its only attempt was used: discarded, and nothing cancelled what waits for it yet.
+    let first = h.workflow_jobs(workflow.id).await;
+    assert_eq!(first[0].1, "discarded");
+
+    // One step further down on each sweep.
+    eventually(
+        "all its dependents cancelled",
+        Duration::from_secs(10),
+        || async {
+            let states: Vec<_> = h
+                .workflow_jobs(workflow.id)
+                .await
+                .into_iter()
+                .map(|j| j.1)
+                .collect();
+            states == ["discarded", "cancelled", "cancelled"]
+        },
+    )
+    .await;
+    wait_for_workflow(&h, workflow.id, "failed").await;
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
 macro_rules! scenarios {
     ($($name:ident),* $(,)?) => {
         mod postgres {
@@ -643,4 +710,5 @@ scenarios!(
     retrying_a_failed_step_makes_what_it_cancelled_wait_again,
     a_cancelled_step_cancels_what_waits_for_it,
     a_finished_workflow_is_pruned_with_its_jobs,
+    the_resolver_ends_what_a_rescued_and_discarded_step_left_behind,
 );

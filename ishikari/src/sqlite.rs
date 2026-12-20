@@ -314,6 +314,90 @@ impl Sqlite {
     }
 }
 
+impl Sqlite {
+    /// The safety-net sweep behind each job's own outcome write (see the Postgres
+    /// `DependencyResolver`): what a job left behind, such as one rescued and discarded, whose
+    /// dependents still wait. Marks dependencies by their upstream's state, releases the jobs
+    /// with every dependency satisfied, cancels those with a failed one, and ends the workflows
+    /// whose jobs have all ended. One write transaction, so no lock is needed against other nodes.
+    pub async fn resolve(&self) -> Result<(), sqlx::Error> {
+        let now = now_us();
+        let mut tx = self.write_tx().await?;
+        sqlx::query(
+            "UPDATE ishikari_job_dependencies SET state = 'satisfied' \
+             WHERE state = 'pending' AND depends_on_job_id IN \
+                   (SELECT id FROM ishikari_jobs WHERE state = 'completed')",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE ishikari_job_dependencies SET state = 'failed' \
+             WHERE state = 'pending' AND depends_on_job_id IN \
+                   (SELECT id FROM ishikari_jobs WHERE state IN ('discarded', 'cancelled'))",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let released = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE ishikari_jobs SET state = 'available', scheduled_at = ?1, {release} \
+             WHERE state IN ('pending', 'scheduled') \
+               AND EXISTS (SELECT 1 FROM ishikari_job_dependencies d \
+                           WHERE d.job_id = ishikari_jobs.id) \
+               AND NOT EXISTS (SELECT 1 FROM ishikari_job_dependencies d \
+                               WHERE d.job_id = ishikari_jobs.id \
+                                 AND d.state IN ('pending', 'failed'))",
+            release = release("'available'"),
+        )))
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if released.rows_affected() > 0 {
+            tracing::info!(
+                released = released.rows_affected(),
+                "released jobs with satisfied dependencies"
+            );
+        }
+        let cancelled: Vec<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "UPDATE ishikari_jobs SET state = 'cancelled', cancelled_at = ?1, {release} \
+             WHERE state IN ('pending', 'scheduled') \
+               AND EXISTS (SELECT 1 FROM ishikari_job_dependencies d \
+                           WHERE d.job_id = ishikari_jobs.id AND d.state = 'failed') \
+             RETURNING workflow_id",
+            release = release("'cancelled'"),
+        )))
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !cancelled.is_empty() {
+            tracing::info!(
+                cancelled = cancelled.len(),
+                "cancelled jobs with failed dependencies"
+            );
+        }
+        sqlx::query(
+            "UPDATE ishikari_workflows SET state = 'failed', completed_at = ?1 \
+             WHERE state = 'running' AND EXISTS (SELECT 1 FROM ishikari_jobs j \
+                 WHERE j.workflow_id = ishikari_workflows.id \
+                   AND j.state IN ('discarded', 'cancelled'))",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE ishikari_workflows SET state = 'completed', completed_at = ?1 \
+             WHERE state = 'running' \
+               AND EXISTS (SELECT 1 FROM ishikari_jobs j \
+                           WHERE j.workflow_id = ishikari_workflows.id) \
+               AND NOT EXISTS (SELECT 1 FROM ishikari_jobs j \
+                               WHERE j.workflow_id = ishikari_workflows.id \
+                                 AND j.state <> 'completed')",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    }
+}
+
 impl Backend for Sqlite {
     type Db = sqlx::Sqlite;
 
@@ -919,9 +1003,17 @@ impl Backend for Sqlite {
         }
     }
 
-    fn start_resolver(&self, _every: Duration) -> JoinHandle<()> {
-        // Workflows and sagas aren't on this backend yet, so nothing is left behind to resolve.
-        tokio::spawn(std::future::pending())
+    fn start_resolver(&self, every: Duration) -> JoinHandle<()> {
+        let storage = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(every);
+            loop {
+                interval.tick().await;
+                if let Err(e) = storage.resolve().await {
+                    tracing::error!(error = %e, "dependency resolution failed");
+                }
+            }
+        })
     }
 
     async fn run_crons(
