@@ -63,11 +63,12 @@ CREATE TABLE IF NOT EXISTS ishikari_crons (
     worker TEXT NOT NULL CHECK (length(worker) > 0 AND length(worker) < 128),
     args TEXT NOT NULL CHECK (json_valid(args)),
     queue TEXT NOT NULL CHECK (length(queue) > 0 AND length(queue) < 128),
-    priority INTEGER NOT NULL DEFAULT 0 CHECK (priority >= 0 AND priority <= 3),
-    max_attempts INTEGER NOT NULL CHECK (max_attempts > 0),
+    priority INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(priority) = 'integer' AND priority >= 0 AND priority <= 3),
+    max_attempts INTEGER NOT NULL CHECK (typeof(max_attempts) = 'integer' AND max_attempts > 0),
     tags TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(tags) AND json_type(tags) = 'array'),
     catch_up TEXT NOT NULL DEFAULT 'all' CHECK (catch_up IN ('all', 'latest', 'none')),
-    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
-    inserted_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (typeof(paused) = 'integer' AND paused IN (0, 1)),
+    inserted_at INTEGER NOT NULL CHECK (typeof(inserted_at) = 'integer'),
+    updated_at INTEGER NOT NULL CHECK (typeof(updated_at) = 'integer')
 );

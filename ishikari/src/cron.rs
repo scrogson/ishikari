@@ -1547,6 +1547,15 @@ mod tests {
             .is_some());
         assert_eq!(db.slots("e").await, [slot]);
 
+        // Paused since it was read.
+        assert!(db.crons.pause("e").await.unwrap());
+        assert!(current
+            .insert_slot(&db.storage, at(10, 2))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(db.slots("e").await, [slot]);
+
         db.finish().await;
     }
 
