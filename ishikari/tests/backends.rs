@@ -727,6 +727,11 @@ async fn two_engines_run_a_fan_in_once<H: Harness>() {
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn a_workflow_in_a_schema_fails_on_sqlite() {
+    deadline(a_workflow_in_a_schema_fails()).await
+}
+
+#[cfg(feature = "sqlite")]
+async fn a_workflow_in_a_schema_fails() {
     let Some(h) = SqliteHarness::start().await else {
         return;
     };
