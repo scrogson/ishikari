@@ -1361,9 +1361,15 @@ async fn sqlite_refuses_a_job_in_a_schema() {
     let backend = h.backend();
     let opts = || InsertOpts::new().schema("jobs");
     let one = ishikari::insert_with(Report, opts(), backend.pool()).await;
-    assert!(one.is_err(), "a schema on SQLite: {one:?}");
+    assert!(
+        matches!(one, Err(sqlx::Error::Configuration(_))),
+        "a schema on SQLite: {one:?}"
+    );
     let all = ishikari::insert_all([Report], opts(), backend.pool()).await;
-    assert!(all.is_err(), "a schema on SQLite: {all:?}");
+    assert!(
+        matches!(all, Err(sqlx::Error::Configuration(_))),
+        "a schema on SQLite: {all:?}"
+    );
     h.finish().await;
 }
 

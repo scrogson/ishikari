@@ -523,7 +523,7 @@ impl Engine {
     }
 
     /// Insert a job with options on this engine's storage (its schema, unless the options name
-    /// another).
+    /// another). SQLite has no schemas: there, options that name one are refused.
     pub fn insert_with<J>(
         &self,
         job: J,
