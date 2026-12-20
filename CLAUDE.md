@@ -88,18 +88,21 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
 - **`sqlite.rs`, `sqlite/schema.sql`** (feature `sqlite`): the second backend, for one host. Timestamps
   are integer microseconds, arrays and objects JSON text, `PRAGMA user_version` is the Postgres
   version the schema matches; waking queues watches `PRAGMA data_version`. The core job
-  statements and the engine's own crons (`cron::CronStore`); `Crons` entries stay Postgres-only. `ishikari/tests/backends.rs` runs each scenario on every backend.
+  statements, the engine's own crons (`cron::CronStore`) and `Crons` entries (`sqlite/crons.rs`:
+  `Crons<Sqlite>`, made with `Crons::of(&sqlite)`; each slot checked and inserted in one
+  `BEGIN IMMEDIATE` transaction). `ishikari/tests/backends.rs` runs each scenario on every backend.
 - **`queue.rs`**: a loop per queue, claiming on each poll, when the engine's listener wakes it, and
   as slots free up while jobs wait. It tracks running jobs in a `JoinSet` (which bounds
   concurrency) and drains on stop. Each run's `CancellationToken` (`cancellation.rs`, in its
   `Context`) is cancelled when its job moves on (checked each interval), at its timeout and on
   shutdown, where a run that then fails is given back.
 - **`insert.rs`**: `insert`, `insert_with`, `insert_all`, `InsertOpts`, `Unique`, `Inserted`.
-- **`cron.rs`**: `Cron` entries, inserted once per slot through a unique key. `Crons` keeps entries
-  in `ishikari_crons` (`CronEntry` to put, `StoredCron` read back), put, paused and deleted while
-  engines run (`*_in` in the caller's transaction): each cron check (`Checks`) reads them again and
-  runs them beside the engine's own, none before its `updated_at`, each slot inserted under a shared
-  lock on its row (`SKIP LOCKED`: a row a transaction holds waits for the next check) so no slot
+- **`cron.rs`**: `Cron` entries, inserted once per slot through a unique key. `Crons<B = Postgres>`
+  (methods per backend: `impl Crons<Postgres>` here) keeps entries in `ishikari_crons`
+  (`CronEntry` to put, `StoredCron` read back), put, paused and deleted while engines run
+  (`*_in` in the caller's transaction): each cron check (`Checks`) reads them again and runs them
+  beside the engine's own, none before its `updated_at`, each slot inserted under a shared lock
+  on its row (`SKIP LOCKED`: a row a transaction holds waits for the next check) so no slot
   follows a delete or pause; while they can't be read, those read last are tried. `CatchUp` picks
   which missed slots are inserted: for an entry the node hadn't read (put, changed or resumed),
   those due by its first check or its last that failed to read them, whenever the entry

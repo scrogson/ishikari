@@ -17,7 +17,8 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
 
 - A SQLite backend, behind the `sqlite` feature (`ishikari::Sqlite`), for one host: embedded apps,
   CLIs, tests and small deployments. Plain jobs, retries, scheduling, uniqueness, pausing and
-  rescue work; workflows, sagas, crons and secrets don't yet. `Sqlite::connect(path)` then
+  rescue work, and crons: an engine's own and entries kept with `Crons::of(&sqlite)`
+  (`Crons<Sqlite>`); workflows, sagas and secrets don't yet. `Sqlite::connect(path)` then
   `migrate()`, and `Engine::builder(..).start(sqlite)`.
 - Queues can be paused and resumed while engines run: `Postgres::pause_queue`, `resume_queue`,
   `is_queue_paused` and `paused_queues`, and `Engine::pause_queue` and `resume_queue`. No node
