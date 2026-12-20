@@ -157,7 +157,8 @@ impl Keyset {
     }
 }
 
-/// The links between the pages of a list of jobs, newest first (see [`Keyset`]).
+/// The links between the pages of a list of jobs, newest first: each page reads on from the
+/// last id of the one before, never from an offset.
 #[derive(Debug, Default)]
 pub struct Pager {
     /// The newest job's id on this page, when there are newer jobs.
