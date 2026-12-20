@@ -88,7 +88,12 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
 - **`sqlite.rs`, `sqlite/schema.sql`** (feature `sqlite`): the second backend, for one host. Timestamps
   are integer microseconds, arrays and objects JSON text, `PRAGMA user_version` is the Postgres
   version the schema matches; waking queues watches `PRAGMA data_version`. The core job
-  statements and the engine's own crons (`cron::CronStore`); `Crons` entries stay Postgres-only. `ishikari/tests/backends.rs` runs each scenario on every backend.
+  statements and the engine's own crons (`cron::CronStore`); `Crons` entries stay Postgres-only.
+  `sqlite/workflows.rs`: pipelines and DAGs (a step's end releases, cancels or revives the
+  steps waiting for it, and finishes its workflow, in the `BEGIN IMMEDIATE` transaction that
+  writes it) and the resolver's sweep; sagas, definition runs and secrets stay Postgres-only
+  (their types take Postgres connections). Multi-statement writes, and claims, use
+  `Sqlite::write_tx`. `ishikari/tests/backends.rs` runs each scenario on every backend.
 - **`queue.rs`**: a loop per queue, claiming on each poll, when the engine's listener wakes it, and
   as slots free up while jobs wait. It tracks running jobs in a `JoinSet` (which bounds
   concurrency) and drains on stop. Each run's `CancellationToken` (`cancellation.rs`, in its
@@ -110,9 +115,14 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
 - **`migrations.rs`, `../migrations/v0N.sql`**: the versioned schema SQL; the CLI writes it into
   hosts' migrations.
 - **`workflows/`**:
-  - `Pipeline`, `Dag`, `Saga`, sharing `step.rs` to insert steps (`pending` when they have
-    upstreams; saga compensations parked `pending` until their rollback releases them);
-  - `Workflow::progress`.
+  - `Pipeline`, `Dag`, `Saga`, sharing `step.rs`, where a step gives its job as a row (`pending`
+    when it has upstreams; saga compensations parked `pending` until their rollback releases
+    them);
+  - `Workflow::progress`;
+  - `store.rs`: `WorkflowDatabase`, sealed, which `Pipeline::run`, `Dag::run` and
+    `Workflow::progress` take a connection of (Postgres, and SQLite with the feature); its
+    `Store` inserts a `Plan` (the steps' rows and upstreams) and reads progress. `Saga` is
+    Postgres's alone.
 - **`dependencies/`**: dependency rows and the `DependencyResolver`, a safety-net sweep for
   workflows, sagas and definition runs a job left behind (one rescued and discarded).
 - **`execution/`**: workflow definitions run by the admin (YAML/JSON node graphs): `NodeTypes`
