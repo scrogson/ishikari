@@ -345,11 +345,14 @@ pub(super) async fn after_completed(
         );
     }
     if let Some(workflow_id) = workflow_id {
+        // A saga is completed by `sagas::advance`, which settles its steps first: with no
+        // compensations, all its jobs are steps, and this would complete it too early.
         sqlx::query(
             "UPDATE ishikari_workflows SET state = 'completed', completed_at = ?2 \
              WHERE id = ?1 AND state = 'running' \
                AND NOT EXISTS (SELECT 1 FROM ishikari_jobs \
-                               WHERE workflow_id = ?1 AND state <> 'completed')",
+                               WHERE workflow_id = ?1 AND state <> 'completed') \
+               AND NOT EXISTS (SELECT 1 FROM ishikari_saga_steps WHERE workflow_id = ?1)",
         )
         .bind(workflow_id)
         .bind(now)

@@ -88,6 +88,9 @@ ishikari-wasm needs Rust 1.97: see Upgrading.
 
 ### Fixed
 
+- A saga with no compensations ended `completed` with its last step still `pending` in
+  `ishikari_saga_steps`: the plain workflow completion took it first. Its steps are now settled
+  before it completes.
 - ishikari-wasm requires wasmtime and wasmtime-wasi 50.0.4 (from 49.0.7), for RUSTSEC-2026-0633
   to RUSTSEC-2026-0643 and RUSTSEC-2026-0646 to RUSTSEC-2026-0648, which no 49 release fixes:
   among them guests able to segfault the host, overflow its stack or stall it, memory

@@ -349,10 +349,14 @@ impl Postgres {
             .bind(workflow_id)
             .execute(&mut *tx)
             .await?;
+            // A saga is completed by `advance_saga`, which settles its steps first: with no
+            // compensations, all its jobs are steps, and this would complete it too early.
+            let steps = self.name("ishikari_saga_steps");
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {workflows} SET state = 'completed', completed_at = now() \
                  WHERE id = $1 AND state = 'running' \
-                   AND NOT EXISTS (SELECT 1 FROM {jobs} WHERE workflow_id = $1 AND state <> 'completed')"
+                   AND NOT EXISTS (SELECT 1 FROM {jobs} WHERE workflow_id = $1 AND state <> 'completed') \
+                   AND NOT EXISTS (SELECT 1 FROM {steps} WHERE workflow_id = $1)"
             )))
             .bind(workflow_id)
             .execute(&mut *tx)
