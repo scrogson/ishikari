@@ -354,6 +354,7 @@ pub(super) async fn after_completed(
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        super::sagas::advance(tx, workflow_id).await?;
     }
     Ok(())
 }
@@ -386,14 +387,16 @@ pub(super) async fn after_failed(
     .execute(&mut *tx)
     .await?;
     if let Some(workflow_id) = workflow_id {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_workflows SET state = 'failed', completed_at = ?2 \
-             WHERE id = ?1 AND state = 'running'",
-        )
+             WHERE id = ?1 AND state = 'running' AND NOT {saga}",
+            saga = super::sagas::is_saga("ishikari_workflows"),
+        )))
         .bind(workflow_id)
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        super::sagas::advance(tx, workflow_id).await?;
     }
     Ok(())
 }
@@ -423,13 +426,16 @@ pub(super) async fn after_retried(
     .execute(&mut *tx)
     .await?;
     if let Some(workflow_id) = workflow_id {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_workflows SET state = 'running', completed_at = NULL \
-             WHERE id = ?1 AND state IN ('failed', 'cancelled')",
-        )
+             WHERE id = ?1 AND state IN ('failed', 'cancelled') AND NOT {saga}",
+            saga = super::sagas::is_saga("ishikari_workflows"),
+        )))
         .bind(workflow_id)
         .execute(&mut *tx)
         .await?;
+        // A failed compensation: its saga's rollback resumes.
+        super::sagas::resume(tx, id, workflow_id).await?;
     }
     Ok(())
 }
@@ -451,13 +457,24 @@ pub(super) async fn after_pruned(
     .bind(deleted)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    let workflows: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "DELETE FROM ishikari_workflows \
          WHERE state IN {FINISHED} \
-           AND NOT EXISTS (SELECT 1 FROM ishikari_jobs j WHERE j.workflow_id = ishikari_workflows.id)"
+           AND NOT EXISTS (SELECT 1 FROM ishikari_jobs j WHERE j.workflow_id = ishikari_workflows.id) \
+         RETURNING id"
     )))
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    // Their saga steps go with them (whether or not the connection enforces foreign keys).
+    if !workflows.is_empty() {
+        sqlx::query(
+            "DELETE FROM ishikari_saga_steps \
+             WHERE workflow_id IN (SELECT value FROM json_each(?1))",
+        )
+        .bind(json_text(&workflows)?)
+        .execute(&mut *tx)
+        .await?;
+    }
     Ok(())
 }
 
@@ -487,15 +504,17 @@ const DOOMED: &str = "SELECT 1 FROM ishikari_jobs j \
        AND EXISTS (SELECT 1 FROM ishikari_job_dependencies d \
                    WHERE d.job_id = j.id AND d.state = 'failed')";
 
-/// Running workflows with a step discarded or cancelled.
+/// Running workflows with a step discarded or cancelled. Not sagas: they roll back instead.
 const FAILED: &str = "SELECT 1 FROM ishikari_workflows w \
      WHERE w.state = 'running' \
+       AND NOT EXISTS (SELECT 1 FROM ishikari_saga_steps s WHERE s.workflow_id = w.id) \
        AND EXISTS (SELECT 1 FROM ishikari_jobs j \
                    WHERE j.workflow_id = w.id AND j.state IN ('discarded', 'cancelled'))";
 
-/// Running workflows whose steps have all completed.
+/// Running workflows whose steps have all completed. Not sagas: they finish as they move on.
 const COMPLETED: &str = "SELECT 1 FROM ishikari_workflows w \
      WHERE w.state = 'running' \
+       AND NOT EXISTS (SELECT 1 FROM ishikari_saga_steps s WHERE s.workflow_id = w.id) \
        AND EXISTS (SELECT 1 FROM ishikari_jobs j WHERE j.workflow_id = w.id) \
        AND NOT EXISTS (SELECT 1 FROM ishikari_jobs j \
                        WHERE j.workflow_id = w.id AND j.state <> 'completed')";
@@ -508,7 +527,8 @@ impl Sqlite {
     pub(super) async fn resolve_once(&self) -> std::result::Result<(), sqlx::Error> {
         let behind: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS ({UNRESOLVED}) OR EXISTS ({READY}) OR EXISTS ({DOOMED}) \
-                 OR EXISTS ({FAILED}) OR EXISTS ({COMPLETED})"
+                 OR EXISTS ({FAILED}) OR EXISTS ({COMPLETED}) OR EXISTS ({SAGAS})",
+            SAGAS = super::sagas::BEHIND,
         )))
         .fetch_one(self.pool())
         .await?;
@@ -565,6 +585,17 @@ impl Sqlite {
             .bind(now)
             .execute(&mut *tx)
             .await?;
+        }
+        // Sagas move on last, as their jobs' ends would have moved them.
+        let sagas: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "{behind} ORDER BY w.id",
+            behind = super::sagas::BEHIND
+        )))
+        .fetch_all(&mut *tx)
+        .await?;
+        for saga in sagas {
+            tracing::warn!(workflow_id = saga, "moving on a saga its jobs left behind");
+            super::sagas::advance(&mut tx, saga).await?;
         }
         tx.commit().await
     }

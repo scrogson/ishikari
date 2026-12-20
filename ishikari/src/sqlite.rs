@@ -453,6 +453,12 @@ impl Backend for Sqlite {
                  scheduled_at = ?2, discarded_at = NULL, cancelled_at = NULL \
              WHERE id = ?1 \
                AND state IN ('discarded', 'cancelled', 'retryable', 'executing', 'scheduled') \
+               AND NOT EXISTS (SELECT 1 FROM ishikari_saga_steps s \
+                               JOIN ishikari_workflows w ON w.id = s.workflow_id \
+                               WHERE s.job_id = ishikari_jobs.id AND w.state <> 'running') \
+               AND NOT EXISTS (SELECT 1 FROM ishikari_saga_steps s \
+                               WHERE s.compensation_job_id = ishikari_jobs.id \
+                                 AND s.state NOT IN ('compensating', 'compensation_failed')) \
              RETURNING workflow_id",
         )
         .bind(id)
