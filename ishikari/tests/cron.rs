@@ -485,23 +485,33 @@ async fn an_entry_named_as_a_static_cron_is_ignored() {
     let Some(db) = TestDb::new().await else {
         return;
     };
-    let statik = Cron::new("same", "* * * * * *", || Ping { n: 1 }).unwrap();
+    // The engine's own `same` won't fall due for months, so any job named `same` is the stored
+    // entry's: it runs every second unless it's ignored. (Were both every second, the engine's
+    // own would insert each slot first and hide the stored one's.)
+    let statik = Cron::new("same", "0 0 1 1 *", || Ping { n: 1 }).unwrap();
     let engine = engine_with("dyn", db.pool.clone(), vec![statik]);
-    Crons::new(db.pool.clone())
-        .put(&every_second_ping("same", 2))
-        .await
-        .unwrap();
-    // The stored entry has had checks to run by the time the engine's own has two slots in.
+    let crons = Crons::new(db.pool.clone());
+    let put = crons.put(&every_second_ping("same", 2)).await.unwrap();
+    // A witness put with it: once a slot of its after both puts is in, the engine has read the
+    // stored entries since, and `same` with them.
+    crons.put(&every_second_ping("witness", 3)).await.unwrap();
     eventually(
-        "two of the engine's slots",
+        "the witness's slots after the put",
         Duration::from_secs(30),
-        || async { pings(&db, "same").await.len() >= 2 },
+        || async {
+            pings(&db, "witness")
+                .await
+                .iter()
+                .filter(|(slot, _)| *slot > put.updated_at())
+                .count()
+                >= 2
+        },
     )
     .await;
-    let slots = pings(&db, "same").await;
-    assert!(
-        slots.iter().all(|(_, n)| *n == 1),
-        "only the engine's own cron: {slots:?}"
+    assert_eq!(
+        pings(&db, "same").await,
+        vec![],
+        "the stored entry named as the engine's own inserts nothing"
     );
 
     engine.shutdown(Duration::from_secs(1)).await;
