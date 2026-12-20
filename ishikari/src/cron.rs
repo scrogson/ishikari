@@ -617,6 +617,14 @@ impl UnreadableCron {
         &self.error
     }
 
+    pub(crate) fn new(name: String, updated_at: DateTime<Utc>, error: CronError) -> Self {
+        Self {
+            name,
+            updated_at,
+            error,
+        }
+    }
+
     pub(crate) fn into_error(self) -> CronError {
         self.error
     }
@@ -637,13 +645,7 @@ impl CronRow {
             .and_then(|schedule| Ok((schedule, timezone?, catch_up?)));
         let (schedule, timezone, catch_up) = match read {
             Ok(read) => read,
-            Err(error) => {
-                return Err(UnreadableCron {
-                    name: self.name,
-                    updated_at: self.updated_at,
-                    error,
-                })
-            }
+            Err(error) => return Err(UnreadableCron::new(self.name, self.updated_at, error)),
         };
         Ok(StoredCron {
             name: self.name,

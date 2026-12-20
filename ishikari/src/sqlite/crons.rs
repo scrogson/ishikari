@@ -31,28 +31,48 @@ const PUT: [&str; 9] = [
     "catch_up",
 ];
 
-fn cron_row(row: &SqliteRow) -> Result<CronRow, sqlx::Error> {
-    Ok(CronRow {
-        name: row.try_get("name")?,
-        pattern: row.try_get("pattern")?,
+/// A row of `ishikari_crons`, or why it can't be read: its `args` or `tags` aren't the JSON they
+/// should be (edited by hand), which leaves this entry out, as an unreadable pattern does, not
+/// the others.
+fn cron_row(row: &SqliteRow) -> Result<Result<CronRow, UnreadableCron>, sqlx::Error> {
+    let name: String = row.try_get("name")?;
+    let pattern: String = row.try_get("pattern")?;
+    let updated_at = from_us(row.try_get("updated_at")?);
+    let args: String = row.try_get("args")?;
+    let tags: String = row.try_get("tags")?;
+    let json = serde_json::from_str::<serde_json::Value>(&args)
+        .and_then(|args| serde_json::from_str::<Vec<String>>(&tags).map(|tags| (args, tags)));
+    let (args, tags) = match json {
+        Ok(json) => json,
+        Err(e) => {
+            let error = crate::CronError {
+                pattern,
+                reason: format!("its args or tags can't be read: {e}"),
+            };
+            return Ok(Err(UnreadableCron::new(name, updated_at, error)));
+        }
+    };
+    Ok(Ok(CronRow {
+        name,
+        pattern,
         timezone: row.try_get("timezone")?,
         worker: row.try_get("worker")?,
-        args: super::decode(&row.try_get::<String, _>("args")?)?,
+        args,
         queue: row.try_get("queue")?,
         priority: row.try_get("priority")?,
         max_attempts: row.try_get("max_attempts")?,
-        tags: super::decode(&row.try_get::<String, _>("tags")?)?,
+        tags,
         catch_up: row.try_get("catch_up")?,
         paused: row.try_get("paused")?,
         inserted_at: from_us(row.try_get("inserted_at")?),
-        updated_at: from_us(row.try_get("updated_at")?),
-    })
+        updated_at,
+    }))
 }
 
 /// A row as a [`StoredCron`], or an error if it can't be read.
 fn stored(row: &SqliteRow) -> Result<StoredCron, sqlx::Error> {
     cron_row(row)?
-        .read()
+        .and_then(CronRow::read)
         .map_err(|u| sqlx::Error::Decode(Box::new(u.into_error())))
 }
 
@@ -202,7 +222,7 @@ impl Crons<Sqlite> {
         let Some(row) = row else {
             return Ok(None);
         };
-        let row = cron_row(&row)?;
+        let row = cron_row(&row)?.map_err(|u| sqlx::Error::Decode(Box::new(u.into_error())))?;
         let now = Utc::now();
         let mut opts = crate::InsertOpts::new()
             .priority(row.priority)
@@ -267,7 +287,7 @@ impl Crons<Sqlite> {
         .fetch_all(self.storage.pool())
         .await?;
         rows.iter()
-            .map(|row| cron_row(row).map(CronRow::read))
+            .map(|row| Ok(cron_row(row)?.and_then(CronRow::read)))
             .collect()
     }
 }
@@ -305,5 +325,55 @@ impl CronStore for Sqlite {
         let inserted = insert_row(&mut tx, &cron.slot_row(slot)).await?;
         tx.commit().await?;
         Ok(Some(inserted))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[ishikari::job]
+    struct Tick;
+
+    #[ishikari::worker]
+    impl crate::Worker for Tick {
+        async fn perform(&self, _: crate::Context) -> crate::PerformResult {
+            crate::Complete::default().into()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_whose_json_cant_be_read_leaves_only_itself_out() {
+        let path = std::env::temp_dir().join(format!("ishikari-{}.db", uuid::Uuid::new_v4()));
+        let sqlite = Sqlite::connect(path.to_str().unwrap()).await.unwrap();
+        sqlite.migrate().await.unwrap();
+        let crons = Crons::of(&sqlite);
+        for name in ["bad", "good"] {
+            let entry = CronEntry::new(name, "* * * * * *", &Tick).unwrap();
+            crons.put(&entry).await.unwrap();
+        }
+        // Not JSON at all is refused.
+        let refused = sqlx::query("UPDATE ishikari_crons SET args = 'not json' WHERE name = 'bad'")
+            .execute(sqlite.pool())
+            .await;
+        assert!(refused.is_err());
+        sqlx::query("UPDATE ishikari_crons SET tags = '[1]' WHERE name = 'bad'")
+            .execute(sqlite.pool())
+            .await
+            .unwrap();
+
+        let all = crons.list_all().await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].as_ref().unwrap_err().name(), "bad");
+        assert_eq!(all[1].as_ref().unwrap().name(), "good");
+        let stored = sqlite.read_stored_crons().await.unwrap();
+        assert_eq!(stored.iter().filter(|c| c.is_ok()).count(), 1);
+        assert!(crons.get("bad").await.unwrap().is_none());
+        assert!(crons.delete("bad").await.unwrap());
+
+        sqlite.pool().close().await;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }
