@@ -18,9 +18,9 @@
 //! ```
 
 use super::error::{Error, Result};
-use super::step::{ErasedStep, StepStart};
+use super::step::ErasedStep;
+use super::store::{sealed::Store, Plan, PlannedStep, WorkflowDatabase};
 use super::workflow::Workflow;
-use crate::dependencies::Dependencies;
 use crate::Worker;
 use serde::Serialize;
 use std::fmt::Debug;
@@ -107,7 +107,9 @@ impl Pipeline {
 
     /// Execute the pipeline.
     ///
-    /// This creates a workflow and inserts all jobs with their dependencies.
+    /// This creates a workflow and inserts all jobs with their dependencies, on `conn` (a
+    /// connection, pool or the caller's transaction) of Postgres or, with the `sqlite`
+    /// feature, SQLite (which has no [schemas](Pipeline::schema): one set is an error).
     /// The first job starts immediately, and each subsequent job waits for
     /// the previous one to complete.
     ///
@@ -116,16 +118,25 @@ impl Pipeline {
     /// Returns the created workflow on success.
     pub fn run<'c, A>(self, conn: A) -> futures::future::BoxFuture<'c, Result<Workflow>>
     where
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
+        A: sqlx::Acquire<'c> + Send + 'c,
+        A::Database: WorkflowDatabase,
     {
-        // Boxed so it can be awaited inside a worker's `perform` (a Send future).
-        Box::pin(self.insert(conn))
+        // Built first, so the future holds no job (a Send future, awaited inside a worker's
+        // `perform`).
+        let plan = self.plan();
+        Box::pin(async move {
+            let plan = plan?;
+            let (name, steps) = (plan.name.clone(), plan.steps.len());
+            let mut conn = conn.acquire().await?;
+            let workflow = <A::Database as Store>::insert_plan(&mut *conn, plan).await?;
+            info!(workflow_id = workflow.id, %name, steps, "inserted pipeline");
+            Ok(workflow)
+        })
     }
 
-    async fn insert<'c, A>(self, conn: A) -> Result<Workflow>
-    where
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
-    {
+    /// The workflow to insert: each step waits for the one before it. Steps are named by
+    /// position, from 1.
+    fn plan(self) -> Result<Plan> {
         if self.steps.is_empty() {
             return Err(Error::InvalidWorkflowState {
                 id: 0,
@@ -133,71 +144,37 @@ impl Pipeline {
                 expected: "at least one step".to_string(),
             });
         }
-
-        let schema = self.schema.as_deref();
-        // One transaction (a savepoint inside the caller's): all of the workflow, or none.
-        let mut conn = conn.acquire().await?;
-        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-
-        let workflow = Workflow::create(&mut *tx, &self.name, self.metadata, schema).await?;
-
-        info!(
-            workflow_id = workflow.id,
-            name = %self.name,
-            steps = self.steps.len(),
-            "starting pipeline"
-        );
-
-        // Each step waits for the one before it. Steps are named by position, from 1.
-        let mut prev_job_id: Option<i64> = None;
-        for (i, step) in self.steps.into_iter().enumerate() {
-            let start = if prev_job_id.is_some() {
-                StepStart::Waiting
-            } else {
-                StepStart::Ready
-            };
-            let name = (i + 1).to_string();
-            let job = step
-                .job
-                .insert_step(&mut tx, schema, workflow.id, &name, start)
-                .await?;
-            info!(
-                workflow_id = workflow.id,
-                job_id = job.id,
-                step = i,
-                "inserted pipeline step"
-            );
-            if let Some(prev_id) = prev_job_id {
-                Dependencies::add(&mut *tx, job.id, prev_id, schema).await?;
-            }
-            prev_job_id = Some(job.id);
-        }
-
-        tx.commit().await?;
-        Ok(workflow)
+        let steps = self
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(i, step)| {
+                Ok(PlannedStep {
+                    row: step.job.step_row(&(i + 1).to_string())?,
+                    upstreams: i.checked_sub(1).into_iter().collect(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Plan {
+            name: self.name,
+            metadata: self.metadata,
+            schema: self.schema,
+            steps,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Job;
     use serde_json::json;
 
     // Dummy job for testing - only implements ErasedStep directly
     #[derive(Debug, Clone)]
     struct DummyJob;
 
-    #[async_trait::async_trait]
     impl ErasedStep for DummyJob {
-        async fn insert_step(
-            &self,
-            _conn: &mut sqlx::PgConnection,
-            _schema: Option<&str>,
-            _workflow_id: i64,
-            _name: &str,
-            _start: StepStart,
-        ) -> std::result::Result<Job, sqlx::Error> {
+        fn step_row(&self, _name: &str) -> std::result::Result<crate::insert::Row, sqlx::Error> {
             unimplemented!("DummyJob is only for validation tests")
         }
     }

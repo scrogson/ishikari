@@ -365,23 +365,14 @@ async fn insert_saga_step(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Job;
     use serde_json::json;
 
     // Dummy job for testing - only implements ErasedJob directly
     #[derive(Debug, Clone)]
     struct DummyJob;
 
-    #[async_trait::async_trait]
     impl ErasedStep for DummyJob {
-        async fn insert_step(
-            &self,
-            _conn: &mut sqlx::PgConnection,
-            _schema: Option<&str>,
-            _workflow_id: i64,
-            _name: &str,
-            _start: StepStart,
-        ) -> std::result::Result<Job, sqlx::Error> {
+        fn step_row(&self, _name: &str) -> std::result::Result<crate::insert::Row, sqlx::Error> {
             unimplemented!("DummyJob is only for validation tests")
         }
     }
