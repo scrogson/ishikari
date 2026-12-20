@@ -12,7 +12,8 @@
 //! writes are one `BEGIN IMMEDIATE` transaction, each guarded by the state it moves from, so two
 //! engines on one file can both sweep.
 //!
-//! [`Saga`](crate::workflows::Saga)s are Postgres's alone.
+//! A [`Saga`](crate::workflows::Saga) moves on in the same transaction (`sagas.rs`): it isn't
+//! failed or completed as a plain workflow is, and the sweep moves on sagas left behind too.
 
 use super::{decode, from_us, json_text, now_us, release, Sqlite};
 use crate::database::sealed::Store;

@@ -16,8 +16,10 @@
 //! [`Pipeline`](crate::workflows::Pipeline)s and [`Dag`](crate::workflows::Dag)s run here too
 //! (`workflows.rs`): a step's end releases or cancels the steps waiting for it, and finishes its
 //! workflow, in the transaction that ends it, and the resolver sweeps up what a job left
-//! behind. [`Saga`](crate::workflows::Saga)s, definition runs and secrets are Postgres-only:
-//! their types take Postgres connections.
+//! behind. So do [`Saga`](crate::workflows::Saga)s (`sagas.rs`): a step's end moves its saga
+//! on, rolling it back in the same transaction when the step failed, and
+//! [`Sqlite::cancel_saga`] cancels one. Definition runs and secrets are Postgres-only: their
+//! types take Postgres connections.
 
 use crate::{Backend, ErrorKind, Inserted, Job, JobState, PausedQueue};
 use chrono::{DateTime, Utc};

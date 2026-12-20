@@ -135,7 +135,8 @@ impl SagaStepBuilder {
 ///    `compensation_failed` and the compensations before it still run. The saga ends
 ///    `compensated` when every compensation completed, `failed` when one didn't. Retrying a
 ///    failed compensation ([`crate::Postgres::retry_job`]) resumes the rollback.
-/// 5. Cancelling a saga ([`crate::Postgres::cancel_saga`]) rolls it back as a failed step does,
+/// 5. Cancelling a saga ([`crate::Postgres::cancel_saga`], and `Sqlite::cancel_saga` with the
+///    `sqlite` feature) rolls it back as a failed step does,
 ///    after letting a running step finish (and undoing it if it completed). Cancelling one of
 ///    its jobs ([`crate::Postgres::cancel_job`]) fails that step.
 ///
