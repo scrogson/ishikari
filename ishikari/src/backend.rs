@@ -1,9 +1,4 @@
-//! The storage an [`Engine`](crate::Engine) runs on.
-//!
-//! A [`Backend`] holds jobs and the statements the engine, its queues and its background tasks
-//! run against them: [`Postgres`], and with the `sqlite` feature `Sqlite`. The trait is generic over the
-//! database rather than a trait object: a job inserted in the caller's transaction takes that
-//! transaction, whose type is the database's.
+//! The storage an [`Engine`](crate::Engine) runs on: see [`Backend`].
 
 use crate::{Cron, ErrorKind, InsertOpts, Inserted, Job, PausedQueue, Worker};
 use chrono::{DateTime, Utc};
