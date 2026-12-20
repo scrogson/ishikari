@@ -1,7 +1,7 @@
 //! The storage an [`Engine`](crate::Engine) runs on.
 //!
 //! A [`Backend`] holds jobs and the statements the engine, its queues and its background tasks
-//! run against them. [`Postgres`] is the one there is today. The trait is generic over the
+//! run against them: [`Postgres`], and with the `sqlite` feature `Sqlite`. The trait is generic over the
 //! database rather than a trait object: a job inserted in the caller's transaction takes that
 //! transaction, whose type is the database's.
 
@@ -13,11 +13,18 @@ use tokio::{sync::Notify, task::JoinHandle};
 
 type Wakes = HashMap<String, Arc<Notify>>;
 
-/// Where an engine keeps its jobs. See the [module](self) docs.
+/// Where an engine keeps its jobs: the statements the engine, its queues and its background
+/// tasks run against them. It is generic over the database rather than a trait object: a job
+/// inserted in the caller's transaction takes that transaction, whose type is the database's.
 ///
 /// Every method that returns a future returns one that is `Send`, as the engine runs them on
 /// spawned tasks.
-pub trait Backend: Debug + Send + Sync + 'static {
+///
+/// The trait is sealed: ishikari's own backends ([`Postgres`](crate::Postgres) and, with the
+/// `sqlite` feature, `Sqlite`) are the only ones, so methods can be added to it without a breaking
+/// change. Methods hidden from these docs are the engine's own (claiming, recording outcomes,
+/// rescue, heartbeats, its background tasks); call them only as the engine does.
+pub trait Backend: sealed::Sealed + Debug + Send + Sync + 'static {
     /// The database, whose connections and transactions jobs are inserted on.
     type Db: sqlx::Database;
 
@@ -43,6 +50,7 @@ pub trait Backend: Debug + Send + Sync + 'static {
         A: sqlx::Acquire<'c, Database = Self::Db> + Send + 'c,
         Self: Sized;
 
+    #[doc(hidden)]
     /// Claim up to `limit` available jobs of `queue` for `node`.
     fn claim(
         &self,
@@ -51,6 +59,7 @@ pub trait Backend: Debug + Send + Sync + 'static {
         limit: i32,
     ) -> impl Future<Output = Result<Vec<Job>, sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Complete a claimed job, with its output.
     fn complete(
         &self,
@@ -58,6 +67,7 @@ pub trait Backend: Debug + Send + Sync + 'static {
         output: Option<&serde_json::Value>,
     ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Record a failed attempt: retry at `retry_at`, or discard on the last attempt.
     fn error(
         &self,
@@ -67,6 +77,7 @@ pub trait Backend: Debug + Send + Sync + 'static {
         retry_at: DateTime<Utc>,
     ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Cancel a claimed job.
     fn cancel(
         &self,
@@ -74,6 +85,7 @@ pub trait Backend: Debug + Send + Sync + 'static {
         reason: Option<&str>,
     ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Run a claimed job again after `seconds`, refunding its attempt.
     fn snooze(
         &self,
@@ -81,6 +93,7 @@ pub trait Backend: Debug + Send + Sync + 'static {
         seconds: u64,
     ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Delete up to `limit` finished jobs older than `older_than`.
     fn prune(
         &self,
@@ -88,6 +101,7 @@ pub trait Backend: Debug + Send + Sync + 'static {
         limit: i64,
     ) -> impl Future<Output = Result<usize, sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Make up to `limit` due scheduled and retryable jobs available.
     fn stage(&self, limit: i32) -> impl Future<Output = Result<usize, sqlx::Error>> + Send;
 
@@ -120,6 +134,7 @@ pub trait Backend: Debug + Send + Sync + 'static {
     /// The paused queues.
     fn paused_queues(&self) -> impl Future<Output = Result<Vec<PausedQueue>, sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Record that `node` is alive and running `queues`.
     fn heartbeat(
         &self,
@@ -127,21 +142,25 @@ pub trait Backend: Debug + Send + Sync + 'static {
         queues: &[String],
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Give jobs (`(id, claims)`) back to their queues, refunding the attempt.
     fn give_back(
         &self,
         jobs: &[(i64, i64)],
     ) -> impl Future<Output = Result<usize, sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Of the claimed jobs (`(id, claims)`), those that moved on: `(id, claims, cancelled)`.
     fn moved_on(
         &self,
         jobs: &[(i64, i64)],
     ) -> impl Future<Output = Result<Vec<(i64, i64, bool)>, sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Remove `node`'s row when it stops.
     fn forget_node(&self, node: &str) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Give back jobs whose node stopped heartbeating; returns `(id, node)` of each.
     fn rescue(
         &self,
@@ -149,12 +168,15 @@ pub trait Backend: Debug + Send + Sync + 'static {
         unowned_after: Duration,
     ) -> impl Future<Output = Result<Vec<(i64, String)>, sqlx::Error>> + Send;
 
+    #[doc(hidden)]
     /// Wake the queues in `wakes` when jobs become available in them, until dropped.
     fn listen(self: Arc<Self>, wakes: Wakes) -> impl Future<Output = ()> + Send;
 
+    #[doc(hidden)]
     /// Start the sweep that releases workflow, saga and run steps a job left behind.
     fn start_resolver(&self, every: Duration) -> JoinHandle<()>;
 
+    #[doc(hidden)]
     /// Insert cron slots as they fall due; see [`EngineBuilder::cron_catch_up`](crate::EngineBuilder).
     fn run_crons(
         self: Arc<Self>,
@@ -162,4 +184,14 @@ pub trait Backend: Debug + Send + Sync + 'static {
         every: Duration,
         catch_up: Duration,
     ) -> impl Future<Output = ()> + Send;
+}
+
+mod sealed {
+    /// Implemented by ishikari's own backends only; see [`Backend`](super::Backend).
+    pub trait Sealed {}
+
+    impl Sealed for crate::Postgres {}
+
+    #[cfg(feature = "sqlite")]
+    impl Sealed for crate::Sqlite {}
 }
