@@ -45,20 +45,6 @@ where
     }
 }
 
-impl dyn ErasedStep {
-    /// Insert the step into workflow `workflow_id`, in Postgres.
-    pub(crate) async fn insert_step(
-        &self,
-        conn: &mut PgConnection,
-        schema: Option<&str>,
-        workflow_id: i64,
-        name: &str,
-        start: StepStart,
-    ) -> Result<Job, sqlx::Error> {
-        insert_step_row(conn, schema, workflow_id, &self.step_row(name)?, start).await
-    }
-}
-
 /// Insert a step's row into workflow `workflow_id`, in Postgres.
 pub(crate) async fn insert_step_row(
     conn: &mut PgConnection,

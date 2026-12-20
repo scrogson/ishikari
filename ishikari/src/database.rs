@@ -1,12 +1,13 @@
 //! The databases jobs are kept in. Whatever takes the caller's connection or transaction
 //! ([`insert`](crate::insert), [`insert_with`](crate::insert_with),
 //! [`insert_all`](crate::insert_all), [`Pipeline::run`](crate::workflows::Pipeline::run),
-//! [`Dag::run`](crate::workflows::Dag::run), [`Workflow::progress`](crate::Workflow::progress))
+//! [`Dag::run`](crate::workflows::Dag::run), [`Saga::run`](crate::workflows::Saga::run),
+//! [`Workflow::progress`](crate::Workflow::progress))
 //! is generic over it, so it runs on that connection's database.
 
 use crate::cron::{Filter, ReadCrons};
 use crate::insert::Row;
-use crate::workflows::store::Plan;
+use crate::workflows::store::{Plan, SagaPlan};
 use crate::workflows::{Result, Workflow, WorkflowProgress};
 use crate::{CronEntry, Inserted, Job, StoredCron};
 use futures::future::BoxFuture;
@@ -14,8 +15,8 @@ use futures::future::BoxFuture;
 /// A database jobs can be kept in: `sqlx::Postgres`, and `sqlx::Sqlite` with the `sqlite`
 /// feature. A [`Backend`](crate::Backend)'s `Db` is one.
 ///
-/// Sealed: its methods are ishikari's own. [`Saga`](crate::workflows::Saga)s,
-/// [`Workflow::create`], [`Workflow::get`], [`Dependencies`](crate::Dependencies) and the
+/// Sealed: its methods are ishikari's own. [`Workflow::create`], [`Workflow::get`],
+/// [`Dependencies`](crate::Dependencies) and the
 /// [`DependencyResolver`](crate::dependencies::DependencyResolver) are Postgres's alone.
 pub trait JobDatabase: sqlx::Database + sealed::Store {}
 
@@ -46,6 +47,14 @@ pub(crate) mod sealed {
         /// the caller's).
         #[doc(hidden)]
         fn insert_plan(conn: &mut Self::Connection, plan: Plan) -> BoxFuture<'_, Result<Workflow>>;
+
+        /// Insert the saga: its workflow, its steps' jobs (each waiting for the one before it),
+        /// their compensations (parked) and its saga steps, all or none.
+        #[doc(hidden)]
+        fn insert_saga(
+            conn: &mut Self::Connection,
+            plan: SagaPlan,
+        ) -> BoxFuture<'_, Result<Workflow>>;
 
         /// The workflow `id` with each of its steps, in the order they were inserted.
         #[doc(hidden)]

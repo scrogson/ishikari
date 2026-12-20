@@ -16,7 +16,8 @@
 
 use super::{decode, from_us, json_text, now_us, release, Sqlite};
 use crate::database::sealed::Store;
-use crate::workflows::store::Plan;
+use crate::workflows::step::StepStart;
+use crate::workflows::store::{Plan, SagaPlan};
 use crate::workflows::{Result, StepProgress, Workflow, WorkflowProgress, WorkflowState};
 use crate::JobState;
 use futures::future::BoxFuture;
@@ -39,7 +40,7 @@ fn no_job_schema(schema: Option<&str>) -> std::result::Result<(), sqlx::Error> {
 }
 
 /// SQLite has no schemas: a workflow in one is refused rather than put in the one database.
-fn no_schema(schema: Option<&str>) -> Result<()> {
+pub(super) fn no_schema(schema: Option<&str>) -> Result<()> {
     match schema {
         Some(schema) => Err(sqlx::Error::Configuration(
             format!(
@@ -53,7 +54,7 @@ fn no_schema(schema: Option<&str>) -> Result<()> {
     }
 }
 
-fn workflow_from_row(row: &SqliteRow) -> std::result::Result<Workflow, sqlx::Error> {
+pub(super) fn workflow_from_row(row: &SqliteRow) -> std::result::Result<Workflow, sqlx::Error> {
     Ok(Workflow {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
@@ -89,7 +90,7 @@ fn step_from_row(row: &SqliteRow) -> std::result::Result<StepProgress, sqlx::Err
     })
 }
 
-const WORKFLOW_COLUMNS: &str = "id, name, state, metadata, inserted_at, completed_at";
+pub(super) const WORKFLOW_COLUMNS: &str = "id, name, state, metadata, inserted_at, completed_at";
 
 impl Store for sqlx::Sqlite {
     fn put_cron<'a>(
@@ -185,27 +186,9 @@ impl Store for sqlx::Sqlite {
             let workflow = workflow_from_row(&row)?;
             let mut ids = Vec::with_capacity(plan.steps.len());
             for step in &plan.steps {
-                let row = &step.row;
-                let id: i64 = sqlx::query_scalar(
-                    "INSERT INTO ishikari_jobs (queue, worker, args, max_attempts, priority, tags, \
-                         meta, state, inserted_at, scheduled_at, workflow_id) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, coalesce(?10, ?9), ?11) \
-                     RETURNING id",
-                )
-                .bind(&row.queue)
-                .bind(row.worker.as_ref())
-                .bind(json_text(&row.args)?)
-                .bind(row.max_attempts)
-                .bind(row.priority)
-                .bind(json_text(&row.tags)?)
-                .bind(json_text(&row.meta)?)
-                .bind(step.start().state().as_str())
-                .bind(now)
-                .bind(row.scheduled_at.map(|at| at.timestamp_micros()))
-                .bind(workflow.id)
-                .fetch_one(&mut *tx)
-                .await?;
-                ids.push(id);
+                ids.push(
+                    insert_step_job(&mut tx, &step.row, step.start(), now, workflow.id).await?,
+                );
             }
             for (step, &id) in plan.steps.iter().zip(&ids) {
                 for &upstream in &step.upstreams {
@@ -222,6 +205,10 @@ impl Store for sqlx::Sqlite {
             tx.commit().await?;
             Ok(workflow)
         })
+    }
+
+    fn insert_saga(conn: &mut SqliteConnection, plan: SagaPlan) -> BoxFuture<'_, Result<Workflow>> {
+        Box::pin(super::sagas::insert(conn, plan))
     }
 
     fn read_progress<'a>(
@@ -271,6 +258,35 @@ impl Store for sqlx::Sqlite {
             Ok(Some(WorkflowProgress { workflow, steps }))
         })
     }
+}
+
+/// Insert a step's job into workflow `workflow_id`, starting as `start` says: its id.
+pub(super) async fn insert_step_job(
+    tx: &mut SqliteConnection,
+    row: &crate::insert::Row,
+    start: StepStart,
+    now: i64,
+    workflow_id: i64,
+) -> std::result::Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO ishikari_jobs (queue, worker, args, max_attempts, priority, tags, \
+             meta, state, inserted_at, scheduled_at, workflow_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, coalesce(?10, ?9), ?11) \
+         RETURNING id",
+    )
+    .bind(&row.queue)
+    .bind(row.worker.as_ref())
+    .bind(json_text(&row.args)?)
+    .bind(row.max_attempts)
+    .bind(row.priority)
+    .bind(json_text(&row.tags)?)
+    .bind(json_text(&row.meta)?)
+    .bind(start.state().as_str())
+    .bind(now)
+    .bind(row.scheduled_at.map(|at| at.timestamp_micros()))
+    .bind(workflow_id)
+    .fetch_one(&mut *tx)
+    .await
 }
 
 /// The jobs downstream of `id`, directly or not, as a JSON array (read with `json_each`).

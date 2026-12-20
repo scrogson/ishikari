@@ -36,6 +36,21 @@ impl PlannedStep {
     }
 }
 
+/// A saga to insert: its steps in order, each a job row with its compensation's.
+pub struct SagaPlan {
+    pub(crate) name: String,
+    pub(crate) metadata: serde_json::Value,
+    pub(crate) schema: Option<String>,
+    pub(crate) steps: Vec<PlannedSagaStep>,
+}
+
+/// One step of a [`SagaPlan`]: it waits for the one before it, and its compensation is parked
+/// until a rollback releases it.
+pub struct PlannedSagaStep {
+    pub(crate) forward: Row,
+    pub(crate) compensation: Option<Row>,
+}
+
 impl Store for sqlx::Postgres {
     fn put_cron<'a>(
         conn: &'a mut sqlx::PgConnection,
@@ -117,6 +132,53 @@ impl Store for sqlx::Postgres {
         })
     }
 
+    fn insert_saga(
+        conn: &mut sqlx::PgConnection,
+        plan: SagaPlan,
+    ) -> BoxFuture<'_, Result<Workflow>> {
+        Box::pin(async move {
+            let schema = plan.schema.as_deref();
+            // One transaction (a savepoint inside the caller's): all of the saga, or none.
+            let mut tx = conn.begin().await?;
+            let workflow = Workflow::create(&mut *tx, &plan.name, plan.metadata, schema).await?;
+            // Each forward step waits for the one before it.
+            let mut prev_job_id: Option<i64> = None;
+            for (step_order, step) in plan.steps.iter().enumerate() {
+                let start = if prev_job_id.is_some() {
+                    StepStart::Waiting
+                } else {
+                    StepStart::Ready
+                };
+                let forward_job =
+                    insert_step_row(&mut tx, schema, workflow.id, &step.forward, start).await?;
+                if let Some(prev_id) = prev_job_id {
+                    crate::Dependencies::add(&mut *tx, forward_job.id, prev_id, schema).await?;
+                }
+                // The compensation waits, parked, until a rollback releases it.
+                let compensation_job_id = match &step.compensation {
+                    Some(row) => Some(
+                        insert_step_row(&mut tx, schema, workflow.id, row, StepStart::Compensation)
+                            .await?
+                            .id,
+                    ),
+                    None => None,
+                };
+                insert_saga_step(
+                    &mut tx,
+                    workflow.id,
+                    forward_job.id,
+                    compensation_job_id,
+                    step_order as i32,
+                    schema,
+                )
+                .await?;
+                prev_job_id = Some(forward_job.id);
+            }
+            tx.commit().await?;
+            Ok(workflow)
+        })
+    }
+
     fn read_progress<'a>(
         conn: &'a mut sqlx::PgConnection,
         id: i64,
@@ -150,4 +212,37 @@ impl Store for sqlx::Postgres {
             Ok(Some(WorkflowProgress { workflow, steps }))
         })
     }
+}
+
+/// Insert a saga step record.
+async fn insert_saga_step(
+    pool: &mut sqlx::PgConnection,
+    workflow_id: i64,
+    job_id: i64,
+    compensation_job_id: Option<i64>,
+    step_order: i32,
+    schema: Option<&str>,
+) -> Result<()> {
+    let table = match schema {
+        Some(s) => format!("{}.ishikari_saga_steps", s),
+        None => "ishikari_saga_steps".to_string(),
+    };
+
+    let query = format!(
+        r#"
+        INSERT INTO {} (workflow_id, job_id, compensation_job_id, step_order, state)
+        VALUES ($1, $2, $3, $4, 'pending')
+        "#,
+        table
+    );
+
+    sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
+        .bind(workflow_id)
+        .bind(job_id)
+        .bind(compensation_job_id)
+        .bind(step_order)
+        .execute(pool)
+        .await?;
+
+    Ok(())
 }

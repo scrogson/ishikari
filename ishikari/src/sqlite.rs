@@ -29,6 +29,7 @@ use tokio::{sync::Notify, task::JoinHandle};
 use tracing::debug;
 
 mod crons;
+mod sagas;
 mod workflows;
 
 /// The Postgres version this schema matches, kept in `PRAGMA user_version`.
