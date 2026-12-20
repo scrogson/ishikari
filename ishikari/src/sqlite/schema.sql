@@ -51,3 +51,34 @@ CREATE TABLE IF NOT EXISTS ishikari_queues (
     paused_at INTEGER,
     updated_at INTEGER NOT NULL
 );
+
+-- Workflows (Postgres's v02, v03 and v05): pipelines and DAGs, and the dependencies between their
+-- steps' jobs. Sagas are Postgres's alone, so there are no saga steps.
+
+CREATE TABLE IF NOT EXISTS ishikari_workflows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'running' CHECK (state IN (
+        'running', 'completed', 'failed', 'cancelled', 'compensating', 'compensated')),
+    metadata TEXT NOT NULL DEFAULT '{}',
+    inserted_at INTEGER NOT NULL,
+    completed_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS ishikari_workflows_state_idx ON ishikari_workflows (state);
+
+CREATE INDEX IF NOT EXISTS ishikari_jobs_workflow_id_idx
+    ON ishikari_jobs (workflow_id) WHERE workflow_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS ishikari_job_dependencies (
+    job_id INTEGER NOT NULL,
+    depends_on_job_id INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'satisfied', 'failed')),
+    PRIMARY KEY (job_id, depends_on_job_id)
+);
+
+CREATE INDEX IF NOT EXISTS ishikari_job_dependencies_depends_on_idx
+    ON ishikari_job_dependencies (depends_on_job_id);
+
+CREATE INDEX IF NOT EXISTS ishikari_job_dependencies_pending_idx
+    ON ishikari_job_dependencies (job_id) WHERE state = 'pending';
