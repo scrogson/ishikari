@@ -83,8 +83,11 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   - releasing unique keys.
 - **`backend.rs`**: the `Backend` trait (generic over `type Db`, so inserts take the caller's
   transaction): the statements the engine, queues, stager, rescuer and pruner run, plus the
-  Postgres-shaped services (`listen`, `start_resolver`, `run_crons`). `Engine`, `Queue` and
-  `Stager` are generic over it, defaulting to `Postgres`.
+  Postgres-shaped services (`listen`, `start_resolver`, `run_crons`). Sealed. `Engine`, `Queue`
+  and `Stager` are plain types: they hold an `Arc<dyn Storage>`, `Storage` being the crate-internal,
+  object-safe form of `Backend` (`BoxFuture`s; every `Backend` is one), so a host has one `Engine`
+  whichever backend it starts. Database generics are only on what takes the caller's transaction
+  (`insert*`, workflow `run`); `Engine::insert`/`insert_with` insert on its own pool.
 - **`sqlite.rs`, `sqlite/schema.sql`** (feature `sqlite`): the second backend, for one host. Timestamps
   are integer microseconds, arrays and objects JSON text, `PRAGMA user_version` is the Postgres
   version the schema matches; waking queues watches `PRAGMA data_version`. The core job

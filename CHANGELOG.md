@@ -12,6 +12,19 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
 - `Complete` is no longer a tuple struct: build it with `Complete::default().message(..)` (and
   `.output(..)`) instead of `Complete(Some(..))`.
 - `Job` has a new field, `output`.
+- `Engine`, `Queue` and `Stager` take no type parameter: an engine is one type whichever backend
+  it was started on (`EngineBuilder::start` takes any backend). `Queue::storage` is no longer
+  public.
+- `Engine::insert_tx` is gone, and `Engine::insert_with` takes no connection: the engine inserts
+  on its own pool. To insert in your own transaction, use `ishikari::insert(job, &mut *tx)`, which
+  inserts into the transaction's database and doesn't apply an engine's schema. If your engine
+  runs on a schema other than the connection's search path, name it:
+  `ishikari::insert_with(job, InsertOpts::new().schema("jobs"), &mut *tx).await?.into_job()`.
+  Otherwise the job can land in tables on the search path that no engine reads. On SQLite, use
+  `<Sqlite as Backend>::insert_with(job, opts, &mut *tx)` (until `insert` takes either database).
+- `Engine::storage` is gone. Keep the `Postgres` (or `Sqlite`) you started the engine with: it is
+  `Clone`, and `Postgres::with_schema(..)` gives it the engine's schema for `Crons`, workflows and
+  the job lookups.
 
 ### Added
 
@@ -20,7 +33,7 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
   rescue work; workflows, sagas, crons and secrets don't yet. `Sqlite::connect(path)` then
   `migrate()`, and `Engine::builder(..).start(sqlite)`.
 - Queues can be paused and resumed while engines run: `Postgres::pause_queue`, `resume_queue`,
-  `is_queue_paused` and `paused_queues`, and `Engine::pause_queue` and `resume_queue`. No node
+  `is_queue_paused` and `paused_queues`, and `Engine::pause_queue`, `resume_queue` and `paused_queues`. No node
   claims a paused queue's jobs, which wait as available, until it's resumed; jobs already running
   finish. The pause is kept in the database (`ishikari_queues`), so it holds on every node and
   across restarts. Resuming wakes listening engines at once.

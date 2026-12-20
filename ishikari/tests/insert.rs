@@ -208,7 +208,6 @@ async fn an_engine_inserts_into_its_schema() {
         .insert_with(
             Sync { town: 1, page: 1 },
             InsertOpts::new().unique(Unique::new()),
-            &pool,
         )
         .await
         .unwrap();
@@ -216,7 +215,6 @@ async fn an_engine_inserts_into_its_schema() {
         .insert_with(
             Sync { town: 1, page: 1 },
             InsertOpts::new().unique(Unique::new()),
-            &pool,
         )
         .await
         .unwrap();

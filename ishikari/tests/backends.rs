@@ -14,7 +14,7 @@ use std::time::Duration;
 
 /// A fresh, migrated store of one backend, and how to look inside it.
 trait Harness: Sized {
-    type B: Backend<Db: WorkflowDatabase>;
+    type B: Backend<Db: WorkflowDatabase> + Clone;
 
     /// `None` when database tests are switched off.
     async fn start() -> Option<Self>;
@@ -125,18 +125,18 @@ impl Worker for Cancels {
     }
 }
 
-fn engine<B: Backend>(backend: B) -> Engine<B> {
+fn engine<B: Backend>(backend: B) -> Engine {
     Engine::builder("backends")
         .with_queue(Queue::builder("default").interval(Duration::from_millis(20)))
         .stager_interval(Duration::from_millis(20))
         .start(backend)
 }
 
-async fn state<B: Backend>(engine: &Engine<B>, id: i64) -> JobState {
+async fn state(engine: &Engine, id: i64) -> JobState {
     engine.job(id).await.unwrap().expect("the job").state
 }
 
-async fn wait_for<B: Backend>(engine: &Engine<B>, id: i64, want: JobState) {
+async fn wait_for(engine: &Engine, id: i64, want: JobState) {
     eventually(
         &format!("job {id} is {want:?}"),
         Duration::from_secs(10),
@@ -179,7 +179,7 @@ async fn a_scheduled_job_runs_when_it_is_due<H: Harness>() {
     let engine = engine(h.backend());
     let opts = InsertOpts::new().schedule_in(Duration::from_millis(1500));
     let id = engine
-        .insert_with(Report, opts, engine.storage().pool())
+        .insert_with(Report, opts)
         .await
         .unwrap()
         .into_job()
@@ -220,7 +220,7 @@ async fn a_waiting_job_can_be_cancelled_and_retried<H: Harness>() {
     let engine = engine(h.backend());
     let opts = InsertOpts::new().schedule_in(Duration::from_secs(3600));
     let id = engine
-        .insert_with(Report, opts, engine.storage().pool())
+        .insert_with(Report, opts)
         .await
         .unwrap()
         .into_job()
@@ -255,13 +255,13 @@ async fn a_paused_queue_keeps_its_jobs_until_resumed<H: Harness>() {
     let id = engine.insert(Report).await.unwrap().id;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(state(&engine, id).await, JobState::Available);
-    let paused = engine.storage().paused_queues().await.unwrap();
+    let paused = engine.paused_queues().await.unwrap();
     assert_eq!(paused.len(), 1);
     assert_eq!(paused[0].queue, "default");
 
     assert!(engine.resume_queue("default").await.unwrap());
     wait_for(&engine, id, JobState::Completed).await;
-    assert!(engine.storage().paused_queues().await.unwrap().is_empty());
+    assert!(engine.paused_queues().await.unwrap().is_empty());
     engine.shutdown(Duration::from_secs(1)).await;
     h.finish().await;
 }
@@ -431,12 +431,14 @@ fn named(steps: &[(&str, JobState)]) -> Vec<(String, JobState)> {
 
 async fn a_pipeline_runs_its_steps_in_order<H: Harness>() {
     let Some(h) = H::start().await else { return };
-    let engine = engine(h.backend());
+    // The host keeps its backend: workflows run on its pool, in the caller's transaction or not.
+    let backend = h.backend();
+    let engine = engine(backend.clone());
     let workflow = Pipeline::new("three")
         .step(Report)
         .step(Report)
         .step(Report)
-        .run(engine.storage().pool())
+        .run(backend.pool())
         .await
         .unwrap();
     assert_eq!(workflow.state, WorkflowState::Running);
@@ -444,11 +446,11 @@ async fn a_pipeline_runs_its_steps_in_order<H: Harness>() {
         "the pipeline completes",
         Duration::from_secs(10),
         || async {
-            progress(engine.storage(), workflow.id).await.workflow.state == WorkflowState::Completed
+            progress(&backend, workflow.id).await.workflow.state == WorkflowState::Completed
         },
     )
     .await;
-    let done = progress(engine.storage(), workflow.id).await;
+    let done = progress(&backend, workflow.id).await;
     assert!(done.workflow.completed_at.is_some());
     assert_eq!(
         step_states(&done),
@@ -703,12 +705,13 @@ async fn two_engines_run_a_fan_in_once<H: Harness>() {
             dag.add(name.as_str(), Report)
         })
         .add_after("join", Report, upstreams.clone());
-    let workflow = dag.run(a.storage().pool()).await.unwrap();
+    let backend = h.backend();
+    let workflow = dag.run(backend.pool()).await.unwrap();
     eventually("the fan-in completes", Duration::from_secs(20), || async {
-        progress(a.storage(), workflow.id).await.workflow.state == WorkflowState::Completed
+        progress(&backend, workflow.id).await.workflow.state == WorkflowState::Completed
     })
     .await;
-    let done = progress(a.storage(), workflow.id).await;
+    let done = progress(&backend, workflow.id).await;
     let join = done.steps.last().unwrap();
     assert_eq!((join.name.as_str(), join.attempt), ("join", 1));
     assert_eq!(join.depends_on, upstreams);
@@ -792,3 +795,25 @@ scenarios!(
     a_finished_workflow_is_pruned_with_its_steps,
     two_engines_run_a_fan_in_once,
 );
+
+/// The point of a plain `Engine`: one type whichever backend it runs on, so a host can choose its
+/// backend at run time and keep engines of both in one place.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn engines_on_either_backend_are_one_type() {
+    // Postgres first: when its tests are switched off, no SQLite file is left behind.
+    let Some(pg) = PostgresHarness::start().await else {
+        return;
+    };
+    let lite = SqliteHarness::start().await.expect("SQLite needs no setup");
+    let engines: Vec<Engine> = vec![engine(pg.backend()), engine(lite.backend())];
+    for engine in &engines {
+        let job = engine.insert(Report).await.unwrap();
+        wait_for(engine, job.id, JobState::Completed).await;
+    }
+    for engine in engines {
+        engine.shutdown(Duration::from_secs(1)).await;
+    }
+    pg.finish().await;
+    lite.finish().await;
+}
