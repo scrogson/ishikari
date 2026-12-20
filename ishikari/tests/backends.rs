@@ -328,17 +328,23 @@ async fn a_job_whose_node_stopped_is_rescued<H: Harness>() {
     h.finish().await;
 }
 
-/// The slots of the `tick` cron's jobs, in id order. Ids are scanned from 1 (each store is fresh),
-/// skipping gaps a unique insert that found its slot taken can leave.
+/// The slots of the `tick` cron's jobs, in id order. Ids are scanned from 1 (each store is fresh)
+/// until 50 in a row are missing: a unique insert that found its slot taken uses up an id on
+/// Postgres, and can retry, so gaps are expected.
 async fn tick_slots<B: Backend>(backend: &B) -> Vec<String> {
-    let mut slots = Vec::new();
-    for id in 1..=200 {
-        if let Some(job) = backend.job(id).await.unwrap() {
-            let meta = job.meta.unwrap_or_default();
-            if meta["cron"] == "tick" {
-                slots.push(meta["slot"].as_str().unwrap().to_string());
+    let (mut slots, mut missing, mut id) = (Vec::new(), 0, 1);
+    while missing < 50 {
+        match backend.job(id).await.unwrap() {
+            Some(job) => {
+                missing = 0;
+                let meta = job.meta.unwrap_or_default();
+                if meta["cron"] == "tick" {
+                    slots.push(meta["slot"].as_str().unwrap().to_string());
+                }
             }
+            None => missing += 1,
         }
+        id += 1;
     }
     slots
 }
