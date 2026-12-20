@@ -24,8 +24,7 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
 - `insert`, `insert_with` and `insert_all` take a connection or transaction of either database
   (`A::Database: ishikari::JobDatabase`, sealed: Postgres, and SQLite with the feature), as
   `Pipeline::run`, `Dag::run` and `Workflow::progress` do. Concrete call sites are unchanged; in
-  code generic over the database, pass `&mut tx` rather than `&mut *tx`. `Backend::insert_with`
-  is gone: use these. On SQLite, a job given a schema is refused (it has none) rather than put
+  code generic over the database, pass `&mut tx` rather than `&mut *tx`. On SQLite, a job given a schema is refused (it has none) rather than put
   where no engine on that schema would run it, and `insert_all` is all or none.
 - `Engine::storage` is gone. Keep the `Postgres` (or `Sqlite`) you started the engine with: it is
   `Clone`, and `Postgres::with_schema(..)` gives it the engine's schema for `Crons`, workflows and
@@ -34,9 +33,10 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
 ### Added
 
 - A SQLite backend, behind the `sqlite` feature (`ishikari::Sqlite`), for one host: embedded apps,
-  CLIs, tests and small deployments. Plain jobs, retries, scheduling, uniqueness, pausing and
-  rescue work; workflows, sagas, crons and secrets don't yet. `Sqlite::connect(path)` then
-  `migrate()`, and `Engine::builder(..).start(sqlite)`.
+  CLIs, tests and small deployments. Plain jobs, retries, scheduling, uniqueness, pausing, rescue,
+  an engine's own crons, pipelines, DAGs and their progress work; sagas, stored `Crons` entries,
+  definition runs and secrets don't yet. `Sqlite::connect(path)` then `migrate()`, and
+  `Engine::builder(..).start(sqlite)`.
 - Queues can be paused and resumed while engines run: `Postgres::pause_queue`, `resume_queue`,
   `is_queue_paused` and `paused_queues`, and `Engine::pause_queue`, `resume_queue` and `paused_queues`. No node
   claims a paused queue's jobs, which wait as available, until it's resumed; jobs already running

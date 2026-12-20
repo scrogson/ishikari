@@ -282,7 +282,9 @@ where
 }
 
 /// Insert several jobs of one type with the same options, all or none. Returns the jobs
-/// inserted; unique duplicates are skipped. On Postgres it's one statement.
+/// inserted; unique duplicates are skipped. On Postgres it's one statement; on SQLite a
+/// transaction, or a savepoint in the caller's (open it with sqlx, `begin_with("BEGIN
+/// IMMEDIATE")`, not a raw `BEGIN` sqlx can't see).
 pub fn insert_all<'c, J, A>(
     jobs: impl IntoIterator<Item = J>,
     opts: InsertOpts,
