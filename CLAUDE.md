@@ -88,7 +88,8 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
 - **`sqlite.rs`, `sqlite/schema.sql`** (feature `sqlite`): the second backend, for one host. Timestamps
   are integer microseconds, arrays and objects JSON text, `PRAGMA user_version` is the Postgres
   version the schema matches; waking queues watches `PRAGMA data_version`. The core job
-  statements and the engine's own crons (`cron::CronStore`); `Crons` entries stay Postgres-only. `ishikari/tests/backends.rs` runs each scenario on every backend.
+  statements, the engine's own crons (`cron::CronStore`; `Crons` entries stay Postgres-only) and
+  pipelines (workflows, dependencies; `Pipeline::run_on::<B, _>`). `ishikari/tests/backends.rs` runs each scenario on every backend.
 - **`queue.rs`**: a loop per queue, claiming on each poll, when the engine's listener wakes it, and
   as slots free up while jobs wait. It tracks running jobs in a `JoinSet` (which bounds
   concurrency) and drains on stop. Each run's `CancellationToken` (`cancellation.rs`, in its
