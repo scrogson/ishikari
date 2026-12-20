@@ -994,18 +994,6 @@ impl crate::Backend for Postgres {
         Postgres::with_schema(self, schema)
     }
 
-    fn insert_with<'c, J, A>(
-        job: J,
-        opts: crate::InsertOpts,
-        conn: A,
-    ) -> futures::future::BoxFuture<'c, Result<crate::Inserted, sqlx::Error>>
-    where
-        J: std::fmt::Debug + serde::Serialize + crate::Worker + Send + Sync + 'static,
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
-    {
-        crate::insert_with(job, opts, conn)
-    }
-
     async fn claim(&self, queue: &str, node: &str, limit: i32) -> Result<Vec<Job>, sqlx::Error> {
         Postgres::claim(self, queue, node, limit).await
     }

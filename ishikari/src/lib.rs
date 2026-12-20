@@ -164,6 +164,7 @@ pub mod __private {
 mod backend;
 mod cancellation;
 mod cron;
+mod database;
 mod engine;
 mod insert;
 pub mod migrations;
@@ -191,6 +192,7 @@ pub use ishikari_macros::{job, worker};
 pub use backend::Backend;
 pub use cancellation::{CancelReason, CancellationToken, WaitForCancellationFuture};
 pub use cron::{CatchUp, Cron, CronEntry, CronError, Crons, StoredCron, UnreadableCron};
+pub use database::JobDatabase;
 pub use engine::{Engine, EngineBuilder, EngineName, ErrorKind, PausedQueue, Postgres, Shutdown};
 pub use insert::{insert_all, insert_with, InsertOpts, Inserted, Unique};
 pub use model::{Job, JobState};
@@ -820,11 +822,13 @@ pub trait Worker: Send + Sync {
 /// worker is [unique](Worker::unique) and a matching job is held; [`insert_with`] tells them
 /// apart and takes options.
 ///
-/// `conn` can be a pool, a connection or a transaction (`&mut *tx`).
+/// `conn` can be a pool, a connection or a transaction (`&mut *tx`), on Postgres or (with the
+/// `sqlite` feature) SQLite. In code generic over the database, pass `&mut tx`.
 pub fn insert<'c, J, A>(job: J, conn: A) -> futures::future::BoxFuture<'c, Result<Job, sqlx::Error>>
 where
     J: Debug + Serialize + Worker + Send + Sync + 'static,
-    A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
+    A: sqlx::Acquire<'c> + Send + 'c,
+    A::Database: JobDatabase,
 {
     let inserted = insert_with(job, InsertOpts::new(), conn);
     Box::pin(async move { inserted.await.map(Inserted::into_job) })

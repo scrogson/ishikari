@@ -58,5 +58,4 @@ pub use dag::Dag;
 pub use error::{Error, Result};
 pub use pipeline::Pipeline;
 pub use saga::{Saga, SagaStepBuilder};
-pub use store::WorkflowDatabase;
 pub use workflow::{StepProgress, Workflow, WorkflowProgress, WorkflowState};

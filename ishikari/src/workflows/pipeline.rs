@@ -19,8 +19,10 @@
 
 use super::error::{Error, Result};
 use super::step::ErasedStep;
-use super::store::{sealed::Store, Plan, PlannedStep, WorkflowDatabase};
+use super::store::{Plan, PlannedStep};
 use super::workflow::Workflow;
+use crate::database::sealed::Store;
+use crate::JobDatabase;
 use crate::Worker;
 use serde::Serialize;
 use std::fmt::Debug;
@@ -122,7 +124,7 @@ impl Pipeline {
     pub fn run<'c, A>(self, conn: A) -> futures::future::BoxFuture<'c, Result<Workflow>>
     where
         A: sqlx::Acquire<'c> + Send + 'c,
-        A::Database: WorkflowDatabase,
+        A::Database: JobDatabase,
     {
         // Built first, so the future holds no job (a Send future, awaited inside a worker's
         // `perform`).

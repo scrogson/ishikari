@@ -1,10 +1,10 @@
 //! The storage an [`Engine`](crate::Engine) runs on: see [`Backend`].
 
+use crate::database::sealed::Store;
 use crate::insert::Row;
-use crate::{Cron, ErrorKind, InsertOpts, Inserted, Job, PausedQueue, Worker};
+use crate::{Cron, ErrorKind, Inserted, Job, PausedQueue};
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use serde::Serialize;
 use std::{collections::HashMap, fmt::Debug, future::Future, sync::Arc, time::Duration};
 use tokio::{sync::Notify, task::JoinHandle};
 
@@ -26,7 +26,7 @@ type MovedOn = Vec<(i64, i64, bool)>;
 /// rescue, heartbeats, its background tasks); call them only as the engine does.
 pub trait Backend: sealed::Sealed + Debug + Send + Sync + 'static {
     /// The database, whose connections and transactions jobs are inserted on.
-    type Db: sqlx::Database;
+    type Db: crate::JobDatabase;
 
     /// The schema jobs are kept in, when one is set.
     fn schema(&self) -> Option<&str>;
@@ -37,17 +37,6 @@ pub trait Backend: sealed::Sealed + Debug + Send + Sync + 'static {
     /// This backend, keeping jobs in `schema`.
     fn with_schema(self, schema: String) -> Self
     where
-        Self: Sized;
-
-    /// Insert a job on `conn` (a connection or the caller's transaction), into `opts.schema`.
-    fn insert_with<'c, J, A>(
-        job: J,
-        opts: InsertOpts,
-        conn: A,
-    ) -> futures::future::BoxFuture<'c, Result<Inserted, sqlx::Error>>
-    where
-        J: Debug + Serialize + Worker + Send + Sync + 'static,
-        A: sqlx::Acquire<'c, Database = Self::Db> + Send + 'c,
         Self: Sized;
 
     #[doc(hidden)]
@@ -187,44 +176,13 @@ pub trait Backend: sealed::Sealed + Debug + Send + Sync + 'static {
 }
 
 mod sealed {
-    use crate::insert::Row;
-    use crate::Inserted;
-    use std::future::Future;
+    /// Implemented by ishikari's own backends only; see [`Backend`](super::Backend).
+    pub trait Sealed {}
 
-    /// Implemented by ishikari's own backends only; see [`Backend`](super::Backend). Holds what
-    /// the engine needs of a backend that isn't part of its public face.
-    pub trait Sealed {
-        /// Insert a job row on the backend's own pool, into `schema` or the backend's.
-        fn insert_row(
-            &self,
-            row: Row,
-            schema: Option<String>,
-        ) -> impl Future<Output = Result<Inserted, sqlx::Error>> + Send;
-    }
-
-    impl Sealed for crate::Postgres {
-        async fn insert_row(
-            &self,
-            row: Row,
-            schema: Option<String>,
-        ) -> Result<Inserted, sqlx::Error> {
-            let schema = schema.as_deref().or(super::Backend::schema(self));
-            let mut conn = self.pool.acquire().await?;
-            crate::insert::insert_row(&mut conn, schema, &row, None).await
-        }
-    }
+    impl Sealed for crate::Postgres {}
 
     #[cfg(feature = "sqlite")]
-    impl Sealed for crate::Sqlite {
-        async fn insert_row(
-            &self,
-            row: Row,
-            _schema: Option<String>,
-        ) -> Result<Inserted, sqlx::Error> {
-            // SQLite has no schemas; `insert_with` on it ignores one too.
-            crate::cron::CronStore::insert_cron_row(self, row).await
-        }
-    }
+    impl Sealed for crate::Sqlite {}
 }
 
 /// What an [`Engine`](crate::Engine), its queues and its stager hold: a [`Backend`] with its type
@@ -311,7 +269,12 @@ impl<B: Backend> Storage for B {
         row: Row,
         schema: Option<String>,
     ) -> BoxFuture<'_, Result<Inserted, sqlx::Error>> {
-        Box::pin(sealed::Sealed::insert_row(self, row, schema))
+        Box::pin(async move {
+            // Into the options' schema, else the backend's.
+            let schema = schema.or_else(|| Backend::schema(self).map(str::to_string));
+            let mut conn = Backend::pool(self).acquire().await?;
+            <B::Db as Store>::insert_row(&mut *conn, schema.as_deref(), row).await
+        })
     }
     fn claim<'a>(
         &'a self,

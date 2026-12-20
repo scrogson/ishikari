@@ -249,11 +249,11 @@ impl Workflow {
     ) -> futures::future::BoxFuture<'c, super::error::Result<Option<WorkflowProgress>>>
     where
         A: sqlx::Acquire<'c> + Send + 'c,
-        A::Database: super::WorkflowDatabase,
+        A::Database: crate::JobDatabase,
     {
         Box::pin(async move {
             let mut conn = conn.acquire().await?;
-            <A::Database as super::store::sealed::Store>::read_progress(&mut *conn, id, schema)
+            <A::Database as crate::database::sealed::Store>::read_progress(&mut *conn, id, schema)
                 .await
         })
     }
