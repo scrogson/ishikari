@@ -81,6 +81,14 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   - `retry_job` and `cancel_job`;
   - pruning;
   - releasing unique keys.
+- **`backend.rs`**: the `Backend` trait (generic over `type Db`, so inserts take the caller's
+  transaction): the statements the engine, queues, stager, rescuer and pruner run, plus the
+  Postgres-shaped services (`listen`, `start_resolver`, `run_crons`). `Engine`, `Queue` and
+  `Stager` are generic over it, defaulting to `Postgres`.
+- **`sqlite.rs`, `sqlite/schema.sql`** (feature `sqlite`): the second backend, for one host. Timestamps
+  are integer microseconds, arrays and objects JSON text, `PRAGMA user_version` is the Postgres
+  version the schema matches; waking queues watches `PRAGMA data_version`. Only the core job
+  statements so far. `ishikari/tests/backends.rs` runs each scenario on every backend.
 - **`queue.rs`**: a loop per queue, claiming on each poll, when the engine's listener wakes it, and
   as slots free up while jobs wait. It tracks running jobs in a `JoinSet` (which bounds
   concurrency) and drains on stop. Each run's `CancellationToken` (`cancellation.rs`, in its

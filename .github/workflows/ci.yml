@@ -48,7 +48,7 @@ jobs:
 
       # Runs the doc tests too.
       - name: Run tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --features ishikari/sqlite
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/ishikari_test
 

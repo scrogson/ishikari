@@ -1,6 +1,6 @@
 mod postgres;
 
-pub(crate) use postgres::qualified;
+pub(crate) use postgres::{error_record, qualified};
 pub use postgres::{ErrorKind, PausedQueue, Postgres};
 
 use crate::queue::{extract_panic_message, QueueBuilder, QueueStop, RESTART_AFTER};

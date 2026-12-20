@@ -170,6 +170,8 @@ pub mod migrations;
 mod model;
 mod queue;
 mod result;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 mod stager;
 
 // workflow orchestration patterns
@@ -194,6 +196,8 @@ pub use insert::{insert_all, insert_with, InsertOpts, Inserted, Unique};
 pub use model::{Job, JobState};
 pub use queue::{Queue, QueueStop};
 pub use result::{Cancel, Complete, PerformError, PerformResult, Snooze, Status};
+#[cfg(feature = "sqlite")]
+pub use sqlite::Sqlite;
 pub use stager::Stager;
 
 // Re-export workflow types for convenience

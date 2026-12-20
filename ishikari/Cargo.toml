@@ -8,6 +8,10 @@ license = "MIT"
 repository = "https://github.com/scrogson/ishikari"
 authors = ["Sonny Scroggin <sonny@scrogg.in>"]
 
+[features]
+# The SQLite backend: one host, many processes sharing a file. See `ishikari::Sqlite`.
+sqlite = ["sqlx/sqlite"]
+
 [dependencies]
 anyhow = "1.0.75"
 async-trait = "0.1.74"
