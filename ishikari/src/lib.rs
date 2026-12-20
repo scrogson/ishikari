@@ -196,7 +196,7 @@ pub use database::JobDatabase;
 pub use engine::{Engine, EngineBuilder, EngineName, ErrorKind, PausedQueue, Postgres, Shutdown};
 pub use insert::{insert_all, insert_with, InsertOpts, Inserted, Unique};
 pub use model::{Job, JobState};
-pub use queue::{Queue, QueueStop};
+pub use queue::{Queue, QueueBuilder, QueueStop};
 pub use result::{Cancel, Complete, PerformError, PerformResult, Snooze, Status};
 #[cfg(feature = "sqlite")]
 pub use sqlite::Sqlite;

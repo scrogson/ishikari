@@ -2,7 +2,7 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{parse_macro_input, DeriveInput, ImplItem, ItemImpl, LitInt, LitStr};
 
-/// Implement [`Worker`] for a job type.
+/// Implement `ishikari::Worker` for a job type.
 ///
 /// Every method written in the impl block is kept. Attributes set the common options without
 /// writing the methods out:
