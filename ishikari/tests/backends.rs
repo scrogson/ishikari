@@ -14,7 +14,7 @@ use std::time::Duration;
 
 /// A fresh, migrated store of one backend, and how to look inside it.
 trait Harness: Sized {
-    type B: Backend<Db: WorkflowDatabase>;
+    type B: Backend<Db: WorkflowDatabase> + Clone;
 
     /// `None` when database tests are switched off.
     async fn start() -> Option<Self>;
@@ -431,12 +431,14 @@ fn named(steps: &[(&str, JobState)]) -> Vec<(String, JobState)> {
 
 async fn a_pipeline_runs_its_steps_in_order<H: Harness>() {
     let Some(h) = H::start().await else { return };
-    let engine = engine(h.backend());
+    // The host keeps its backend: workflows run on its pool, in the caller's transaction or not.
+    let backend = h.backend();
+    let engine = engine(backend.clone());
     let workflow = Pipeline::new("three")
         .step(Report)
         .step(Report)
         .step(Report)
-        .run(engine.storage().pool())
+        .run(backend.pool())
         .await
         .unwrap();
     assert_eq!(workflow.state, WorkflowState::Running);
@@ -444,11 +446,11 @@ async fn a_pipeline_runs_its_steps_in_order<H: Harness>() {
         "the pipeline completes",
         Duration::from_secs(10),
         || async {
-            progress(engine.storage(), workflow.id).await.workflow.state == WorkflowState::Completed
+            progress(&backend, workflow.id).await.workflow.state == WorkflowState::Completed
         },
     )
     .await;
-    let done = progress(engine.storage(), workflow.id).await;
+    let done = progress(&backend, workflow.id).await;
     assert!(done.workflow.completed_at.is_some());
     assert_eq!(
         step_states(&done),
@@ -703,12 +705,13 @@ async fn two_engines_run_a_fan_in_once<H: Harness>() {
             dag.add(name.as_str(), Report)
         })
         .add_after("join", Report, upstreams.clone());
-    let workflow = dag.run(a.storage().pool()).await.unwrap();
+    let backend = h.backend();
+    let workflow = dag.run(backend.pool()).await.unwrap();
     eventually("the fan-in completes", Duration::from_secs(20), || async {
-        progress(a.storage(), workflow.id).await.workflow.state == WorkflowState::Completed
+        progress(&backend, workflow.id).await.workflow.state == WorkflowState::Completed
     })
     .await;
-    let done = progress(a.storage(), workflow.id).await;
+    let done = progress(&backend, workflow.id).await;
     let join = done.steps.last().unwrap();
     assert_eq!((join.name.as_str(), join.attempt), ("join", 1));
     assert_eq!(join.depends_on, upstreams);
