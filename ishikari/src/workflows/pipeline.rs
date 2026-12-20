@@ -110,6 +110,9 @@ impl Pipeline {
     /// This creates a workflow and inserts all jobs with their dependencies, on `conn` (a
     /// connection, pool or the caller's transaction) of Postgres or, with the `sqlite`
     /// feature, SQLite (which has no [schemas](Pipeline::schema): one set is an error).
+    /// On SQLite, a transaction of the caller's that reads before this writes should begin
+    /// with `BEGIN IMMEDIATE` (`pool.begin_with("BEGIN IMMEDIATE")`): a deferred one fails with
+    /// "database is locked" when another connection wrote since it read.
     /// The first job starts immediately, and each subsequent job waits for
     /// the previous one to complete.
     ///

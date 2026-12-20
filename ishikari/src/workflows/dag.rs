@@ -228,6 +228,10 @@ impl Dag {
     /// `sqlite` feature, SQLite (which has no [schemas](Dag::schema): one set is an error), and
     /// returns the workflow.
     ///
+    /// On SQLite, a transaction of the caller's that reads before this writes should begin
+    /// with `BEGIN IMMEDIATE` (`pool.begin_with("BEGIN IMMEDIATE")`): a deferred one fails with
+    /// "database is locked" when another connection wrote since it read.
+    ///
     /// Jobs without dependencies will start immediately. Jobs with dependencies wait in
     /// `pending` until every job they depend on has completed.
     ///
