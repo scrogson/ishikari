@@ -444,8 +444,7 @@ async fn a_pipeline_runs_its_steps_in_order<H: Harness>() {
         "the pipeline completes",
         Duration::from_secs(10),
         || async {
-            progress(engine.storage(), workflow.id).await.workflow.state
-                == WorkflowState::Completed
+            progress(engine.storage(), workflow.id).await.workflow.state == WorkflowState::Completed
         },
     )
     .await;
@@ -460,7 +459,10 @@ async fn a_pipeline_runs_its_steps_in_order<H: Harness>() {
         ])
     );
     let depends: Vec<Vec<String>> = done.steps.iter().map(|s| s.depends_on.clone()).collect();
-    assert_eq!(depends, [vec![], vec!["1".to_string()], vec!["2".to_string()]]);
+    assert_eq!(
+        depends,
+        [vec![], vec!["1".to_string()], vec!["2".to_string()]]
+    );
     for pair in done.steps.windows(2) {
         assert!(
             pair[1].attempted_at.unwrap() >= pair[0].completed_at.unwrap(),
@@ -499,7 +501,11 @@ async fn a_dag_step_runs_only_after_both_its_upstreams<H: Harness>() {
     assert_eq!(claimed.len(), 2, "the join step waits");
     assert!(backend.complete(&claimed[0], None).await.unwrap());
     let half = progress(&backend, workflow.id).await;
-    assert_eq!(half.steps[2].state, JobState::Pending, "one upstream is running");
+    assert_eq!(
+        half.steps[2].state,
+        JobState::Pending,
+        "one upstream is running"
+    );
     assert_eq!(half.workflow.state, WorkflowState::Running);
 
     assert!(backend.complete(&claimed[1], None).await.unwrap());
@@ -629,7 +635,12 @@ async fn the_resolver_cancels_what_a_rescued_step_left_behind<H: Harness>() {
     assert_eq!(left.steps[0].state, JobState::Discarded);
     assert_eq!(left.steps[1].state, JobState::Pending);
 
-    let resolver = backend.start_resolver(Duration::from_millis(50));
+    // Two engines' resolvers on one store sweep at once.
+    let other = h.backend();
+    let resolvers = [
+        backend.start_resolver(Duration::from_millis(50)),
+        other.start_resolver(Duration::from_millis(50)),
+    ];
     eventually(
         "the resolver fails the workflow",
         Duration::from_secs(10),
@@ -639,7 +650,9 @@ async fn the_resolver_cancels_what_a_rescued_step_left_behind<H: Harness>() {
         },
     )
     .await;
-    resolver.abort();
+    resolvers.iter().for_each(|r| r.abort());
+    let done = progress(&backend, workflow.id).await;
+    assert_eq!(done.steps[1].attempt, 0, "the cancelled step never ran");
     h.finish().await;
 }
 
@@ -666,6 +679,47 @@ async fn a_finished_workflow_is_pruned_with_its_steps<H: Harness>() {
         .await
         .unwrap()
         .is_none());
+    h.finish().await;
+}
+
+async fn two_engines_run_a_fan_in_once<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = |name: &str| {
+        Engine::builder(name)
+            .with_queue(
+                Queue::builder("default")
+                    .concurrency(4)
+                    .interval(Duration::from_millis(20)),
+            )
+            .stager_interval(Duration::from_millis(20))
+            .resolver_interval(Duration::from_millis(50))
+            .start(h.backend())
+    };
+    let (a, b) = (engine("a"), engine("b"));
+    let upstreams: Vec<String> = (0..8).map(|i| format!("up{i}")).collect();
+    let dag = upstreams
+        .iter()
+        .fold(Dag::new("fan-in"), |dag, name| {
+            dag.add(name.as_str(), Report)
+        })
+        .add_after("join", Report, upstreams.clone());
+    let workflow = dag.run(a.storage().pool()).await.unwrap();
+    eventually("the fan-in completes", Duration::from_secs(20), || async {
+        progress(a.storage(), workflow.id).await.workflow.state == WorkflowState::Completed
+    })
+    .await;
+    let done = progress(a.storage(), workflow.id).await;
+    let join = done.steps.last().unwrap();
+    assert_eq!((join.name.as_str(), join.attempt), ("join", 1));
+    assert_eq!(join.depends_on, upstreams);
+    let last_upstream = done.steps[..8]
+        .iter()
+        .map(|s| s.completed_at.unwrap())
+        .max()
+        .unwrap();
+    assert!(join.attempted_at.unwrap() >= last_upstream);
+    a.shutdown(Duration::from_secs(1)).await;
+    b.shutdown(Duration::from_secs(1)).await;
     h.finish().await;
 }
 
@@ -731,4 +785,5 @@ scenarios!(
     cancelling_a_step_cancels_what_depends_on_it,
     the_resolver_cancels_what_a_rescued_step_left_behind,
     a_finished_workflow_is_pruned_with_its_steps,
+    two_engines_run_a_fan_in_once,
 );

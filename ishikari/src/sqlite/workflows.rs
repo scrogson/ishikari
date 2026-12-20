@@ -150,7 +150,9 @@ impl Store for sqlx::Sqlite {
                 return Ok(None);
             };
             let workflow = workflow_from_row(&row)?;
-            let name = |t: &str| format!("coalesce(json_extract({t}.meta, '$.ishikari_step'), CAST({t}.id AS TEXT))");
+            let name = |t: &str| {
+                format!("coalesce(json_extract({t}.meta, '$.ishikari_step'), CAST({t}.id AS TEXT))")
+            };
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"
                 SELECT {j} AS name,
@@ -181,7 +183,10 @@ impl Store for sqlx::Sqlite {
 }
 
 /// The jobs downstream of `id`, directly or not, as a JSON array (read with `json_each`).
-async fn downstream(tx: &mut SqliteConnection, id: i64) -> std::result::Result<String, sqlx::Error> {
+async fn downstream(
+    tx: &mut SqliteConnection,
+    id: i64,
+) -> std::result::Result<String, sqlx::Error> {
     let ids: Vec<i64> = sqlx::query_scalar(
         "WITH RECURSIVE down(id) AS ( \
              SELECT job_id FROM ishikari_job_dependencies WHERE depends_on_job_id = ?1 \

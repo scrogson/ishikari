@@ -68,18 +68,15 @@ pub(crate) mod sealed {
 }
 
 impl sealed::Store for sqlx::Postgres {
-    fn insert_plan(
-        conn: &mut sqlx::PgConnection,
-        plan: Plan,
-    ) -> BoxFuture<'_, Result<Workflow>> {
+    fn insert_plan(conn: &mut sqlx::PgConnection, plan: Plan) -> BoxFuture<'_, Result<Workflow>> {
         Box::pin(async move {
             let schema = plan.schema.as_deref();
             let mut tx = conn.begin().await?;
             let workflow = Workflow::create(&mut *tx, &plan.name, plan.metadata, schema).await?;
             let mut ids = Vec::with_capacity(plan.steps.len());
             for step in &plan.steps {
-                let job = insert_step_row(&mut tx, schema, workflow.id, &step.row, step.start())
-                    .await?;
+                let job =
+                    insert_step_row(&mut tx, schema, workflow.id, &step.row, step.start()).await?;
                 ids.push(job.id);
             }
             for (step, &id) in plan.steps.iter().zip(&ids) {

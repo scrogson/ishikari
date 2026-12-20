@@ -283,7 +283,11 @@ impl Dag {
             .map(|step| {
                 Ok(PlannedStep {
                     row: step.job.step_row(&step.name)?,
-                    upstreams: step.depends_on.iter().map(|d| position[d.as_str()]).collect(),
+                    upstreams: step
+                        .depends_on
+                        .iter()
+                        .map(|d| position[d.as_str()])
+                        .collect(),
                 })
             })
             .collect::<Result<_>>()?;
