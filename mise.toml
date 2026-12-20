@@ -1,6 +1,6 @@
 [tools]
 "aqua:theseus-rs/postgresql-binaries" = "latest"
-rust = { version = "latest", profile = "default", components = "rustfmt,clippy" }
+rust = { version = "1.100.1", profile = "default", components = "rustfmt,clippy" }
 node = "22"
 
 [env]
