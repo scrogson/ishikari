@@ -10,8 +10,8 @@
 //! The schema is `schema.sql`, applied by [`Sqlite::migrate`]. Timestamps are integer
 //! microseconds, and arrays and objects are JSON text.
 //!
-//! An engine's own [`Cron`](crate::Cron)s run here as on Postgres; entries kept with
-//! [`Crons`](crate::Crons) are Postgres-only.
+//! An engine's own [`Cron`](crate::Cron)s run here as on Postgres, and so do entries kept with
+//! [`Crons::of`](crate::Crons::of) the engine's `Sqlite`.
 
 use crate::{Backend, ErrorKind, InsertOpts, Inserted, Job, JobState, PausedQueue, Worker};
 use chrono::{DateTime, Utc};
@@ -22,6 +22,8 @@ use sqlx::{Acquire, Connection, Row, SqliteConnection, SqlitePool};
 use std::{collections::HashMap, fmt::Debug, str::FromStr, sync::Arc, time::Duration};
 use tokio::{sync::Notify, task::JoinHandle};
 use tracing::debug;
+
+mod crons;
 
 /// The Postgres version this schema matches, kept in `PRAGMA user_version`.
 const SCHEMA_VERSION: i64 = 13;
@@ -705,27 +707,4 @@ async fn insert_row(
     let job = job_from_row(&existing)?;
     debug!(id = job.id, worker = %job.worker, queue = %job.queue, "job not inserted: a duplicate");
     Ok(Inserted::Duplicate(job))
-}
-
-impl crate::cron::CronStore for Sqlite {
-    async fn insert_cron_row(&self, row: crate::insert::Row) -> Result<Inserted, sqlx::Error> {
-        let mut conn = self.pool.acquire().await?;
-        insert_row(&mut conn, &row).await
-    }
-
-    async fn read_stored_crons(
-        &self,
-    ) -> Result<Vec<Result<crate::StoredCron, crate::UnreadableCron>>, sqlx::Error> {
-        // `Crons` keeps entries in Postgres only, so there are none to read here.
-        Ok(Vec::new())
-    }
-
-    async fn insert_stored_slot(
-        &self,
-        _cron: &crate::StoredCron,
-        _slot: DateTime<Utc>,
-    ) -> Result<Option<Inserted>, sqlx::Error> {
-        // Never called: none are read (above). `None` reads as an entry since changed.
-        Ok(None)
-    }
 }

@@ -51,3 +51,23 @@ CREATE TABLE IF NOT EXISTS ishikari_queues (
     paused_at INTEGER,
     updated_at INTEGER NOT NULL
 );
+
+-- Cron entries kept in the database (`ishikari::Crons`), Postgres's v11. `updated_at` is when the
+-- entry last changed (or was paused or resumed): no slot before it is inserted, and a slot read
+-- before it isn't. Each change moves it on by at least a microsecond, so it never repeats.
+
+CREATE TABLE IF NOT EXISTS ishikari_crons (
+    name TEXT PRIMARY KEY CHECK (length(name) > 0),
+    pattern TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    worker TEXT NOT NULL CHECK (length(worker) > 0 AND length(worker) < 128),
+    args TEXT NOT NULL,
+    queue TEXT NOT NULL CHECK (length(queue) > 0 AND length(queue) < 128),
+    priority INTEGER NOT NULL DEFAULT 0 CHECK (priority >= 0 AND priority <= 3),
+    max_attempts INTEGER NOT NULL CHECK (max_attempts > 0),
+    tags TEXT NOT NULL DEFAULT '[]',
+    catch_up TEXT NOT NULL DEFAULT 'all' CHECK (catch_up IN ('all', 'latest', 'none')),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+    inserted_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
