@@ -778,9 +778,10 @@ impl CronRow {
 ///
 /// With the `sqlite` feature, [`Crons::of`] an engine's `Sqlite` keeps the entries in its file,
 /// and the `_in` methods take a SQLite connection or transaction. SQLite has one writer: while a
-/// caller's transaction that put or deleted an entry is open, every node's slot inserts wait for
-/// it (up to the busy timeout), not that entry's alone. Open such a transaction with
-/// `BEGIN IMMEDIATE` and keep it short.
+/// caller's transaction that put, deleted, paused or resumed an entry is open, every write to
+/// the file waits for it (up to the busy timeout, then fails): every node's slot inserts, not
+/// that entry's alone, and its claims, completions and other job writes too. Open such a
+/// transaction with `BEGIN IMMEDIATE` and keep it short.
 #[derive(Clone, Debug)]
 pub struct Crons {
     pool: Arc<dyn CronPool>,
@@ -908,6 +909,9 @@ impl Crons {
     ///
     /// Under `REPEATABLE READ` or `SERIALIZABLE`, a put racing another of the same name fails
     /// with a serialization error, for the caller to retry its transaction.
+    ///
+    /// On SQLite, while the transaction is open every write to the file waits, not this entry's
+    /// slots alone (see [On SQLite](Crons#on-sqlite)).
     pub fn put_in<'c, A>(
         &self,
         conn: A,
@@ -934,6 +938,9 @@ impl Crons {
     /// [`delete`](Self::delete) in the caller's transaction (`&mut tx`). Once it commits, no
     /// node inserts another of the entry's slots; while it's open, they wait (no other entry's
     /// do), and if it rolls back, those still due are inserted.
+    ///
+    /// On SQLite, while the transaction is open every write to the file waits, not this entry's
+    /// slots alone (see [On SQLite](Crons#on-sqlite)).
     pub fn delete_in<'c, A>(&self, conn: A, name: &str) -> BoxFuture<'c, Result<bool, sqlx::Error>>
     where
         A: Acquire<'c> + Send + 'c,
@@ -958,6 +965,9 @@ impl Crons {
 
     /// [`pause`](Self::pause) in the caller's transaction (`&mut tx`). Until it commits, the
     /// entry's slots wait, and another pause or resume of it does too.
+    ///
+    /// On SQLite, while the transaction is open every write to the file waits, not this entry's
+    /// slots alone (see [On SQLite](Crons#on-sqlite)).
     pub fn pause_in<'c, A>(&self, conn: A, name: &str) -> BoxFuture<'c, Result<bool, sqlx::Error>>
     where
         A: Acquire<'c> + Send + 'c,
@@ -978,6 +988,9 @@ impl Crons {
     /// [`resume`](Self::resume) in the caller's transaction (`&mut tx`). Until it commits, the
     /// entry's slots wait (even if it wasn't paused), and another pause or resume of it does
     /// too.
+    ///
+    /// On SQLite, while the transaction is open every write to the file waits, not this entry's
+    /// slots alone (see [On SQLite](Crons#on-sqlite)).
     pub fn resume_in<'c, A>(&self, conn: A, name: &str) -> BoxFuture<'c, Result<bool, sqlx::Error>>
     where
         A: Acquire<'c> + Send + 'c,

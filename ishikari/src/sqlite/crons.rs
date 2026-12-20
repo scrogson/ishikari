@@ -50,6 +50,12 @@ fn cron_row(row: &SqliteRow) -> Result<CronRow, UnreadableCron> {
     })
 }
 
+/// Microseconds as a time, or why not: one out of range (edited by hand) isn't clamped to a
+/// time the entry would wait for forever, but makes the row unreadable.
+fn time(us: i64, column: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::from_timestamp_micros(us).ok_or_else(|| format!("{column}: {us} is out of range"))
+}
+
 fn decode_row(row: &SqliteRow) -> Result<CronRow, String> {
     let json = |column: &str| -> Result<String, String> {
         row.try_get(column).map_err(|e| format!("{column}: {e}"))
@@ -69,8 +75,14 @@ fn decode_row(row: &SqliteRow) -> Result<CronRow, String> {
         tags,
         catch_up: row.try_get("catch_up").map_err(get("catch_up"))?,
         paused: row.try_get("paused").map_err(get("paused"))?,
-        inserted_at: from_us(row.try_get("inserted_at").map_err(get("inserted_at"))?),
-        updated_at: from_us(row.try_get("updated_at").map_err(get("updated_at"))?),
+        inserted_at: time(
+            row.try_get("inserted_at").map_err(get("inserted_at"))?,
+            "inserted_at",
+        )?,
+        updated_at: time(
+            row.try_get("updated_at").map_err(get("updated_at"))?,
+            "updated_at",
+        )?,
     })
 }
 
@@ -277,18 +289,40 @@ mod tests {
     }
 
     /// A fresh, migrated database file, and its path to remove.
-    async fn open() -> (Sqlite, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("ishikari-{}.db", uuid::Uuid::new_v4()));
-        let sqlite = Sqlite::connect(path.to_str().unwrap()).await.unwrap();
-        sqlite.migrate().await.unwrap();
-        (sqlite, path)
+    /// A database file's files, removed when dropped, even when a test panics.
+    struct Files(std::path::PathBuf);
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
     }
 
-    async fn close(sqlite: Sqlite, path: std::path::PathBuf) {
+    /// A fresh, migrated database file.
+    async fn open() -> (Sqlite, Files) {
+        let path = std::env::temp_dir().join(format!("ishikari-{}.db", uuid::Uuid::new_v4()));
+        let files = Files(path.clone());
+        let sqlite = Sqlite::connect(path.to_str().unwrap()).await.unwrap();
+        sqlite.migrate().await.unwrap();
+        (sqlite, files)
+    }
+
+    async fn close(sqlite: Sqlite, files: Files) {
         sqlite.pool().close().await;
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
+        drop(files);
+    }
+
+    /// Run `sql` on `sqlite` past the table's checks, as a hand edit could.
+    async fn edit_by_hand(sqlite: &Sqlite, sql: &str) {
+        let mut conn = sqlite.pool().acquire().await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "PRAGMA ignore_check_constraints = ON; {sql}; PRAGMA ignore_check_constraints = OFF"
+        )))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     }
 
     fn entry(name: &str) -> CronEntry {
@@ -316,7 +350,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_entry_read_before_a_delete_pause_or_change_inserts_nothing_after_it() {
-        let (sqlite, path) = open().await;
+        let (sqlite, files) = open().await;
         let crons = Crons::of(&sqlite);
         let slot = "2030-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
         type Change = fn(&Crons) -> futures::future::BoxFuture<'_, ()>;
@@ -352,12 +386,12 @@ mod tests {
         assert!(matches!(first, Some(Inserted::New(_))));
         let again = sqlite.insert_stored_slot(&read, slot).await.unwrap();
         assert!(matches!(again, Some(Inserted::Duplicate(_))));
-        close(sqlite, path).await;
+        close(sqlite, files).await;
     }
 
     #[tokio::test]
     async fn an_entry_whose_column_cant_be_read_leaves_only_itself_out() {
-        let (sqlite, path) = open().await;
+        let (sqlite, files) = open().await;
         let crons = Crons::of(&sqlite);
         for name in ["bad", "good"] {
             crons.put(&entry(name)).await.unwrap();
@@ -365,15 +399,7 @@ mod tests {
         // The table refuses it.
         let set_text = "UPDATE ishikari_crons SET max_attempts = 'abc' WHERE name = 'bad'";
         assert!(sqlx::query(set_text).execute(sqlite.pool()).await.is_err());
-        // Written past the checks, by hand.
-        let mut conn = sqlite.pool().acquire().await.unwrap();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "PRAGMA ignore_check_constraints = ON; {set_text}; PRAGMA ignore_check_constraints = OFF"
-        )))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-        drop(conn);
+        edit_by_hand(&sqlite, set_text).await;
 
         let all = crons.list_all().await.unwrap();
         assert_eq!(all.len(), 2);
@@ -396,18 +422,15 @@ mod tests {
         let stored = sqlite.read_stored_crons().await.unwrap();
         assert_eq!(stored.iter().filter(|c| c.is_ok()).count(), 1);
         assert!(crons.delete("bad").await.unwrap());
-        close(sqlite, path).await;
+        close(sqlite, files).await;
     }
 
     #[tokio::test]
     async fn an_entry_whose_json_cant_be_read_leaves_only_itself_out() {
-        let path = std::env::temp_dir().join(format!("ishikari-{}.db", uuid::Uuid::new_v4()));
-        let sqlite = Sqlite::connect(path.to_str().unwrap()).await.unwrap();
-        sqlite.migrate().await.unwrap();
+        let (sqlite, files) = open().await;
         let crons = Crons::of(&sqlite);
         for name in ["bad", "good"] {
-            let entry = CronEntry::new(name, "* * * * * *", &Tick).unwrap();
-            crons.put(&entry).await.unwrap();
+            crons.put(&entry(name)).await.unwrap();
         }
         // Not JSON at all is refused.
         let refused = sqlx::query("UPDATE ishikari_crons SET args = 'not json' WHERE name = 'bad'")
@@ -427,10 +450,31 @@ mod tests {
         assert_eq!(stored.iter().filter(|c| c.is_ok()).count(), 1);
         assert!(crons.get("bad").await.unwrap().is_none());
         assert!(crons.delete("bad").await.unwrap());
+        close(sqlite, files).await;
+    }
 
-        sqlite.pool().close().await;
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    #[tokio::test]
+    async fn an_entry_whose_time_is_out_of_range_leaves_only_itself_out() {
+        let (sqlite, files) = open().await;
+        let crons = Crons::of(&sqlite);
+        for name in ["bad", "good"] {
+            crons.put(&entry(name)).await.unwrap();
         }
+        // Past chrono's last time, which `i64` microseconds reach.
+        edit_by_hand(
+            &sqlite,
+            "UPDATE ishikari_crons SET updated_at = 9223372036854775807 WHERE name = 'bad'",
+        )
+        .await;
+
+        let all = crons.list_all().await.unwrap();
+        assert_eq!(all.len(), 2);
+        let bad = all[0].as_ref().unwrap_err();
+        assert_eq!(bad.name(), "bad");
+        assert!(bad.error().reason.contains("updated_at"), "{}", bad.error());
+        assert_eq!(all[1].as_ref().unwrap().name(), "good");
+        let stored = sqlite.read_stored_crons().await.unwrap();
+        assert_eq!(stored.iter().filter(|c| c.is_ok()).count(), 1);
+        close(sqlite, files).await;
     }
 }

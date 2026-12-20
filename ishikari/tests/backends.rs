@@ -1236,6 +1236,29 @@ async fn a_stored_cron_is_put_and_deleted_in_the_callers_transaction<H: Harness>
     h.finish().await;
 }
 
+async fn two_engines_insert_each_stored_cron_slot_once<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    // Each its own backend: on SQLite, a pool of its own on the file.
+    let (a, b) = (cron_engine(h.backend()), cron_engine(h.backend()));
+    let backend = h.backend();
+    let crons = ishikari::Crons::of(&backend);
+    crons.put(&every_second("shared")).await.unwrap();
+    eventually(
+        "stored cron slots are inserted",
+        Duration::from_secs(30),
+        || async { stored_slots(&backend, "shared").await.len() >= 4 },
+    )
+    .await;
+    let mut slots = stored_slots(&backend, "shared").await;
+    let count = slots.len();
+    slots.sort();
+    slots.dedup();
+    assert_eq!(slots.len(), count, "no slot twice");
+    a.shutdown(Duration::from_secs(1)).await;
+    b.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
 macro_rules! scenarios {
     ($($name:ident),* $(,)?) => {
         mod postgres {
@@ -1314,6 +1337,7 @@ scenarios!(
     a_paused_stored_cron_inserts_nothing_until_resumed,
     a_stored_cron_changes_only_when_put_differently,
     a_stored_cron_is_put_and_deleted_in_the_callers_transaction,
+    two_engines_insert_each_stored_cron_slot_once,
     a_pipeline_runs_its_steps_in_order,
     a_dag_step_runs_only_after_both_its_upstreams,
     a_discarded_step_cancels_its_dependents_and_fails_the_workflow,
