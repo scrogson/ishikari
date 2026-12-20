@@ -52,8 +52,8 @@ CREATE TABLE IF NOT EXISTS ishikari_queues (
     updated_at INTEGER NOT NULL
 );
 
--- Workflows (Postgres's v02, v03 and v05): pipelines and DAGs, and the dependencies between their
--- steps' jobs. Sagas are Postgres's alone, so there are no saga steps.
+-- Workflows (Postgres's v02, v03, v05 and v06): pipelines, DAGs and sagas, the dependencies
+-- between their steps' jobs, and each saga's steps with their compensations.
 
 CREATE TABLE IF NOT EXISTS ishikari_workflows (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,6 +82,26 @@ CREATE INDEX IF NOT EXISTS ishikari_job_dependencies_depends_on_idx
 
 CREATE INDEX IF NOT EXISTS ishikari_job_dependencies_pending_idx
     ON ishikari_job_dependencies (job_id) WHERE state = 'pending';
+
+-- A saga's steps, in order, each with its job and its compensation's. Deleted with its workflow
+-- (the cascade needs foreign keys on; pruning deletes them itself too).
+CREATE TABLE IF NOT EXISTS ishikari_saga_steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_id INTEGER NOT NULL REFERENCES ishikari_workflows (id) ON DELETE CASCADE,
+    job_id INTEGER,
+    compensation_job_id INTEGER,
+    step_order INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN (
+        'pending', 'executing', 'completed', 'failed',
+        'compensating', 'compensated', 'compensation_failed'))
+);
+
+CREATE INDEX IF NOT EXISTS ishikari_saga_steps_workflow_idx ON ishikari_saga_steps (workflow_id);
+
+CREATE INDEX IF NOT EXISTS ishikari_saga_steps_job_idx ON ishikari_saga_steps (job_id);
+
+CREATE INDEX IF NOT EXISTS ishikari_saga_steps_compensation_idx
+    ON ishikari_saga_steps (compensation_job_id);
 
 -- Cron entries kept in the database (`ishikari::Crons`), Postgres's v11. `updated_at` is when the
 -- entry last changed (or was paused or resumed): no slot before it is inserted, and a slot read
