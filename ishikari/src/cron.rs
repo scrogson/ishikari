@@ -780,8 +780,11 @@ impl CronRow {
 /// and the `_in` methods take a SQLite connection or transaction. SQLite has one writer: while a
 /// caller's transaction that put, deleted, paused or resumed an entry is open, every write to
 /// the file waits for it (up to the busy timeout, then fails): every node's slot inserts, not
-/// that entry's alone, and its claims, completions and other job writes too. Open such a
-/// transaction with `BEGIN IMMEDIATE` and keep it short.
+/// that entry's alone, and its claims, completions and other job writes too. A slot whose insert
+/// fails is tried again while it's within
+/// [`cron_catch_up`](crate::EngineBuilder::cron_catch_up), so a transaction held longer than that
+/// loses every entry's slots due meanwhile, the engines' own too. Open such a transaction with
+/// `BEGIN IMMEDIATE` and keep it short.
 #[derive(Clone, Debug)]
 pub struct Crons {
     pool: Arc<dyn CronPool>,
