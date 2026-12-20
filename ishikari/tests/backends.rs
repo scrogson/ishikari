@@ -1435,6 +1435,7 @@ scenarios!(
     an_insert_is_kept_only_when_the_callers_transaction_commits,
     a_unique_batch_skips_its_own_duplicates,
     a_saga_whose_steps_all_complete_completes_and_drops_its_compensations,
+    a_saga_without_compensations_completes_every_step,
     a_failed_step_rolls_the_saga_back_at_once_in_reverse_order,
     a_parked_or_dropped_compensation_cannot_be_retried,
     a_rolled_back_saga_cannot_be_retried_forward,
@@ -1687,6 +1688,35 @@ async fn a_saga_whose_steps_all_complete_completes_and_drops_its_compensations<H
         );
     }
     assert_eq!(h.saga_steps(wf.id).await, ["completed"; 3]);
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+/// With no compensations, every job of a saga is a step, so the last one's completion also
+/// completes the workflow the way a plain one completes. Its saga steps must still be settled:
+/// none left `pending` under a completed saga.
+async fn a_saga_without_compensations_completes_every_step<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("notify")
+        .step(Book { millis: 0 })
+        .no_compensate()
+        .step(Book { millis: 0 })
+        .no_compensate()
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let engine = saga_engine(backend.clone(), "sagas", HOUR);
+
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Completed
+    );
+    let j = saga_jobs(&backend, wf.id).await;
+    for step in ["1", "2"] {
+        assert_eq!(j[step].state, JobState::Completed, "step {step}");
+    }
+    assert_eq!(h.saga_steps(wf.id).await, ["completed"; 2]);
     engine.shutdown(Duration::from_secs(1)).await;
     h.finish().await;
 }
