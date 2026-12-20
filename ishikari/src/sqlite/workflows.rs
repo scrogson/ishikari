@@ -12,11 +12,13 @@
 //! writes are one `BEGIN IMMEDIATE` transaction, each guarded by the state it moves from, so two
 //! engines on one file can both sweep.
 //!
-//! [`Saga`](crate::workflows::Saga)s are Postgres's alone.
+//! A [`Saga`](crate::workflows::Saga) moves on in the same transaction (`sagas.rs`): it isn't
+//! failed or completed as a plain workflow is, and the sweep moves on sagas left behind too.
 
 use super::{decode, from_us, json_text, now_us, release, Sqlite};
 use crate::database::sealed::Store;
-use crate::workflows::store::Plan;
+use crate::workflows::step::StepStart;
+use crate::workflows::store::{Plan, SagaPlan};
 use crate::workflows::{Result, StepProgress, Workflow, WorkflowProgress, WorkflowState};
 use crate::JobState;
 use futures::future::BoxFuture;
@@ -39,7 +41,7 @@ fn no_job_schema(schema: Option<&str>) -> std::result::Result<(), sqlx::Error> {
 }
 
 /// SQLite has no schemas: a workflow in one is refused rather than put in the one database.
-fn no_schema(schema: Option<&str>) -> Result<()> {
+pub(super) fn no_schema(schema: Option<&str>) -> Result<()> {
     match schema {
         Some(schema) => Err(sqlx::Error::Configuration(
             format!(
@@ -53,7 +55,7 @@ fn no_schema(schema: Option<&str>) -> Result<()> {
     }
 }
 
-fn workflow_from_row(row: &SqliteRow) -> std::result::Result<Workflow, sqlx::Error> {
+pub(super) fn workflow_from_row(row: &SqliteRow) -> std::result::Result<Workflow, sqlx::Error> {
     Ok(Workflow {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
@@ -89,7 +91,7 @@ fn step_from_row(row: &SqliteRow) -> std::result::Result<StepProgress, sqlx::Err
     })
 }
 
-const WORKFLOW_COLUMNS: &str = "id, name, state, metadata, inserted_at, completed_at";
+pub(super) const WORKFLOW_COLUMNS: &str = "id, name, state, metadata, inserted_at, completed_at";
 
 impl Store for sqlx::Sqlite {
     fn put_cron<'a>(
@@ -185,27 +187,9 @@ impl Store for sqlx::Sqlite {
             let workflow = workflow_from_row(&row)?;
             let mut ids = Vec::with_capacity(plan.steps.len());
             for step in &plan.steps {
-                let row = &step.row;
-                let id: i64 = sqlx::query_scalar(
-                    "INSERT INTO ishikari_jobs (queue, worker, args, max_attempts, priority, tags, \
-                         meta, state, inserted_at, scheduled_at, workflow_id) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, coalesce(?10, ?9), ?11) \
-                     RETURNING id",
-                )
-                .bind(&row.queue)
-                .bind(row.worker.as_ref())
-                .bind(json_text(&row.args)?)
-                .bind(row.max_attempts)
-                .bind(row.priority)
-                .bind(json_text(&row.tags)?)
-                .bind(json_text(&row.meta)?)
-                .bind(step.start().state().as_str())
-                .bind(now)
-                .bind(row.scheduled_at.map(|at| at.timestamp_micros()))
-                .bind(workflow.id)
-                .fetch_one(&mut *tx)
-                .await?;
-                ids.push(id);
+                ids.push(
+                    insert_step_job(&mut tx, &step.row, step.start(), now, workflow.id).await?,
+                );
             }
             for (step, &id) in plan.steps.iter().zip(&ids) {
                 for &upstream in &step.upstreams {
@@ -222,6 +206,10 @@ impl Store for sqlx::Sqlite {
             tx.commit().await?;
             Ok(workflow)
         })
+    }
+
+    fn insert_saga(conn: &mut SqliteConnection, plan: SagaPlan) -> BoxFuture<'_, Result<Workflow>> {
+        Box::pin(super::sagas::insert(conn, plan))
     }
 
     fn read_progress<'a>(
@@ -271,6 +259,35 @@ impl Store for sqlx::Sqlite {
             Ok(Some(WorkflowProgress { workflow, steps }))
         })
     }
+}
+
+/// Insert a step's job into workflow `workflow_id`, starting as `start` says: its id.
+pub(super) async fn insert_step_job(
+    tx: &mut SqliteConnection,
+    row: &crate::insert::Row,
+    start: StepStart,
+    now: i64,
+    workflow_id: i64,
+) -> std::result::Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO ishikari_jobs (queue, worker, args, max_attempts, priority, tags, \
+             meta, state, inserted_at, scheduled_at, workflow_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, coalesce(?10, ?9), ?11) \
+         RETURNING id",
+    )
+    .bind(&row.queue)
+    .bind(row.worker.as_ref())
+    .bind(json_text(&row.args)?)
+    .bind(row.max_attempts)
+    .bind(row.priority)
+    .bind(json_text(&row.tags)?)
+    .bind(json_text(&row.meta)?)
+    .bind(start.state().as_str())
+    .bind(now)
+    .bind(row.scheduled_at.map(|at| at.timestamp_micros()))
+    .bind(workflow_id)
+    .fetch_one(&mut *tx)
+    .await
 }
 
 /// The jobs downstream of `id`, directly or not, as a JSON array (read with `json_each`).
@@ -338,6 +355,7 @@ pub(super) async fn after_completed(
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        super::sagas::advance(tx, workflow_id).await?;
     }
     Ok(())
 }
@@ -370,14 +388,16 @@ pub(super) async fn after_failed(
     .execute(&mut *tx)
     .await?;
     if let Some(workflow_id) = workflow_id {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_workflows SET state = 'failed', completed_at = ?2 \
-             WHERE id = ?1 AND state = 'running'",
-        )
+             WHERE id = ?1 AND state = 'running' AND NOT {saga}",
+            saga = super::sagas::is_saga("ishikari_workflows"),
+        )))
         .bind(workflow_id)
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        super::sagas::advance(tx, workflow_id).await?;
     }
     Ok(())
 }
@@ -407,13 +427,16 @@ pub(super) async fn after_retried(
     .execute(&mut *tx)
     .await?;
     if let Some(workflow_id) = workflow_id {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_workflows SET state = 'running', completed_at = NULL \
-             WHERE id = ?1 AND state IN ('failed', 'cancelled')",
-        )
+             WHERE id = ?1 AND state IN ('failed', 'cancelled') AND NOT {saga}",
+            saga = super::sagas::is_saga("ishikari_workflows"),
+        )))
         .bind(workflow_id)
         .execute(&mut *tx)
         .await?;
+        // A failed compensation: its saga's rollback resumes.
+        super::sagas::resume(tx, id, workflow_id).await?;
     }
     Ok(())
 }
@@ -435,13 +458,24 @@ pub(super) async fn after_pruned(
     .bind(deleted)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    let workflows: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "DELETE FROM ishikari_workflows \
          WHERE state IN {FINISHED} \
-           AND NOT EXISTS (SELECT 1 FROM ishikari_jobs j WHERE j.workflow_id = ishikari_workflows.id)"
+           AND NOT EXISTS (SELECT 1 FROM ishikari_jobs j WHERE j.workflow_id = ishikari_workflows.id) \
+         RETURNING id"
     )))
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    // Their saga steps go with them (whether or not the connection enforces foreign keys).
+    if !workflows.is_empty() {
+        sqlx::query(
+            "DELETE FROM ishikari_saga_steps \
+             WHERE workflow_id IN (SELECT value FROM json_each(?1))",
+        )
+        .bind(json_text(&workflows)?)
+        .execute(&mut *tx)
+        .await?;
+    }
     Ok(())
 }
 
@@ -471,15 +505,17 @@ const DOOMED: &str = "SELECT 1 FROM ishikari_jobs j \
        AND EXISTS (SELECT 1 FROM ishikari_job_dependencies d \
                    WHERE d.job_id = j.id AND d.state = 'failed')";
 
-/// Running workflows with a step discarded or cancelled.
+/// Running workflows with a step discarded or cancelled. Not sagas: they roll back instead.
 const FAILED: &str = "SELECT 1 FROM ishikari_workflows w \
      WHERE w.state = 'running' \
+       AND NOT EXISTS (SELECT 1 FROM ishikari_saga_steps s WHERE s.workflow_id = w.id) \
        AND EXISTS (SELECT 1 FROM ishikari_jobs j \
                    WHERE j.workflow_id = w.id AND j.state IN ('discarded', 'cancelled'))";
 
-/// Running workflows whose steps have all completed.
+/// Running workflows whose steps have all completed. Not sagas: they finish as they move on.
 const COMPLETED: &str = "SELECT 1 FROM ishikari_workflows w \
      WHERE w.state = 'running' \
+       AND NOT EXISTS (SELECT 1 FROM ishikari_saga_steps s WHERE s.workflow_id = w.id) \
        AND EXISTS (SELECT 1 FROM ishikari_jobs j WHERE j.workflow_id = w.id) \
        AND NOT EXISTS (SELECT 1 FROM ishikari_jobs j \
                        WHERE j.workflow_id = w.id AND j.state <> 'completed')";
@@ -492,7 +528,8 @@ impl Sqlite {
     pub(super) async fn resolve_once(&self) -> std::result::Result<(), sqlx::Error> {
         let behind: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS ({UNRESOLVED}) OR EXISTS ({READY}) OR EXISTS ({DOOMED}) \
-                 OR EXISTS ({FAILED}) OR EXISTS ({COMPLETED})"
+                 OR EXISTS ({FAILED}) OR EXISTS ({COMPLETED}) OR EXISTS ({SAGAS})",
+            SAGAS = super::sagas::BEHIND,
         )))
         .fetch_one(self.pool())
         .await?;
@@ -549,6 +586,17 @@ impl Sqlite {
             .bind(now)
             .execute(&mut *tx)
             .await?;
+        }
+        // Sagas move on last, as their jobs' ends would have moved them.
+        let sagas: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "{behind} ORDER BY w.id",
+            behind = super::sagas::BEHIND
+        )))
+        .fetch_all(&mut *tx)
+        .await?;
+        for saga in sagas {
+            tracing::warn!(workflow_id = saga, "moving on a saga its jobs left behind");
+            super::sagas::advance(&mut tx, saga).await?;
         }
         tx.commit().await
     }

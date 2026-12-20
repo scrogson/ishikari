@@ -6,8 +6,11 @@ mod common;
 
 use common::{eventually, TestDb};
 use ishikari::prelude::*;
-use ishikari::workflows::{Dag, Pipeline, Workflow, WorkflowProgress, WorkflowState};
+use ishikari::workflows::{
+    Dag, Pipeline, Saga, StepProgress, Workflow, WorkflowProgress, WorkflowState,
+};
 use ishikari::{Backend, Cron, Engine, ErrorKind, InsertOpts, JobState, Postgres, Queue, Unique};
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// A fresh, migrated store of one backend, and how to look inside it.
@@ -31,6 +34,18 @@ trait Harness: Sized {
 
     /// How many dependency rows and jobs there are.
     async fn rows(&self) -> (i64, i64);
+
+    /// The states of saga `workflow`'s steps, first step first.
+    async fn saga_steps(&self, workflow: i64) -> Vec<String>;
+
+    /// How many saga step rows there are.
+    async fn saga_rows(&self) -> i64;
+
+    /// Cancel saga `id` (`cancel_saga`, each backend's own).
+    async fn cancel_saga(&self, id: i64, reason: Option<&str>) -> bool;
+
+    /// Set `fixed` in job `id`'s meta (see `FailsUntilFixed`).
+    async fn fix(&self, id: i64);
 }
 
 struct PostgresHarness(TestDb);
@@ -72,6 +87,35 @@ impl Harness for PostgresHarness {
         .fetch_one(&self.0.pool)
         .await
         .unwrap()
+    }
+
+    async fn saga_steps(&self, workflow: i64) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT state FROM ishikari_saga_steps WHERE workflow_id = $1 ORDER BY step_order",
+        )
+        .bind(workflow)
+        .fetch_all(&self.0.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn saga_rows(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM ishikari_saga_steps")
+            .fetch_one(&self.0.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn cancel_saga(&self, id: i64, reason: Option<&str>) -> bool {
+        self.backend().cancel_saga(id, reason).await.unwrap()
+    }
+
+    async fn fix(&self, id: i64) {
+        sqlx::query("UPDATE ishikari_jobs SET meta = meta || '{\"fixed\": true}' WHERE id = $1")
+            .bind(id)
+            .execute(&self.0.pool)
+            .await
+            .unwrap();
     }
 }
 
@@ -134,6 +178,37 @@ impl Harness for SqliteHarness {
         .fetch_one(self.backend().pool())
         .await
         .unwrap()
+    }
+
+    async fn saga_steps(&self, workflow: i64) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT state FROM ishikari_saga_steps WHERE workflow_id = ?1 ORDER BY step_order",
+        )
+        .bind(workflow)
+        .fetch_all(self.backend().pool())
+        .await
+        .unwrap()
+    }
+
+    async fn saga_rows(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM ishikari_saga_steps")
+            .fetch_one(self.backend().pool())
+            .await
+            .unwrap()
+    }
+
+    async fn cancel_saga(&self, id: i64, reason: Option<&str>) -> bool {
+        self.backend().cancel_saga(id, reason).await.unwrap()
+    }
+
+    async fn fix(&self, id: i64) {
+        sqlx::query(
+            "UPDATE ishikari_jobs SET meta = json_set(meta, '$.fixed', json('true')) WHERE id = ?1",
+        )
+        .bind(id)
+        .execute(self.backend().pool())
+        .await
+        .unwrap();
     }
 }
 
@@ -1031,6 +1106,13 @@ async fn a_workflow_in_a_schema_fails() {
         .run(backend.pool())
         .await;
     assert!(inserted.is_err(), "{inserted:?}");
+    let saga = Saga::new("tenant")
+        .schema("tenant")
+        .step(Report)
+        .no_compensate()
+        .run(backend.pool())
+        .await;
+    assert!(saga.is_err(), "{saga:?}");
     let read = Workflow::progress(backend.pool(), 1, Some("tenant")).await;
     assert!(read.is_err(), "{read:?}");
     h.finish().await;
@@ -1352,6 +1434,21 @@ scenarios!(
     a_workflow_is_inserted_in_the_callers_transaction,
     an_insert_is_kept_only_when_the_callers_transaction_commits,
     a_unique_batch_skips_its_own_duplicates,
+    a_saga_whose_steps_all_complete_completes_and_drops_its_compensations,
+    a_failed_step_rolls_the_saga_back_at_once_in_reverse_order,
+    a_parked_or_dropped_compensation_cannot_be_retried,
+    a_rolled_back_saga_cannot_be_retried_forward,
+    a_failed_compensation_does_not_stop_the_rest,
+    retrying_a_failed_compensation_finishes_the_rollback,
+    a_saga_without_compensations_whose_step_is_cancelled_is_rolled_back,
+    cancelling_a_saga_undoes_its_completed_steps,
+    cancelling_a_saga_waits_for_its_running_step_then_undoes_it,
+    a_sweep_during_a_rollback_leaves_it_alone,
+    two_engines_release_each_compensation_once_in_reverse_order,
+    only_the_resolver_rolls_back_a_saga_whose_step_was_rescued_then_discarded,
+    no_retry_runs_a_saga_forward_once_its_rollback_has_begun,
+    a_rolled_back_saga_is_pruned_with_its_steps,
+    a_saga_is_inserted_in_the_callers_transaction,
 );
 
 /// The point of a plain `Engine`: one type whichever backend it runs on, so a host can choose its
@@ -1423,4 +1520,936 @@ fn inserts_in_a_transaction_are_send(
             .unwrap();
         tx.commit().await.unwrap();
     });
+}
+
+// Sagas: Postgres's `tests/sagas.rs`, on every backend.
+
+#[ishikari::job]
+#[derive(Clone)]
+struct Book {
+    millis: u64,
+}
+
+#[ishikari::worker]
+impl Worker for Book {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        tokio::time::sleep(Duration::from_millis(self.millis)).await;
+        Complete::default().into()
+    }
+}
+
+#[ishikari::job]
+#[derive(Clone)]
+struct StepFails;
+
+#[ishikari::worker(max_attempts = 1)]
+impl Worker for StepFails {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        Err("step failed".into())
+    }
+}
+
+#[ishikari::job]
+#[derive(Clone)]
+struct CancelsItself;
+
+#[ishikari::worker]
+impl Worker for CancelsItself {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        Cancel::default().message("not today").into()
+    }
+}
+
+/// Gates opened so far (see `Gated`).
+static OPEN_GATES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Open `gate`: the `Gated` jobs waiting on it complete.
+fn open_gate(gate: &str) {
+    OPEN_GATES.lock().unwrap().push(gate.to_string());
+}
+
+/// Runs until the test opens its gate (each scenario its own, as both backends' run at once).
+#[ishikari::job]
+#[derive(Clone)]
+struct Gated {
+    gate: String,
+}
+
+#[ishikari::worker]
+impl Worker for Gated {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        while !OPEN_GATES.lock().unwrap().contains(&self.gate) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Complete::default().into()
+    }
+}
+
+/// Never runs: no engine in these tests works its queue.
+#[ishikari::job]
+#[derive(Clone)]
+struct Elsewhere;
+
+#[ishikari::worker(queue = "elsewhere")]
+impl Worker for Elsewhere {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        Complete::default().into()
+    }
+}
+
+#[ishikari::job]
+#[derive(Clone)]
+struct FailsUntilFixed;
+
+#[ishikari::worker(max_attempts = 1)]
+impl Worker for FailsUntilFixed {
+    async fn perform(&self, ctx: Context) -> PerformResult {
+        // Fails until the test "fixes" it by setting meta.fixed.
+        if ctx
+            .job()
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("fixed"))
+            .is_none()
+        {
+            return Err("not yet".into());
+        }
+        Complete::default().into()
+    }
+}
+
+/// An engine for sagas whose resolver sweeps every `resolver` (an hour: only at start, so only
+/// the job statements themselves move a saga on).
+fn saga_engine<B: Backend>(backend: B, name: &str, resolver: Duration) -> Engine {
+    Engine::builder(name)
+        .stager_interval(Duration::from_millis(20))
+        .resolver_interval(resolver)
+        .with_queue(
+            Queue::builder("default")
+                .concurrency(4)
+                .interval(Duration::from_millis(20)),
+        )
+        .start(backend)
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// Each job of saga `id` by step name ("1", "2", …, "compensate-1", …).
+async fn saga_jobs<B: Backend>(backend: &B, id: i64) -> HashMap<String, StepProgress> {
+    progress(backend, id)
+        .await
+        .steps
+        .into_iter()
+        .map(|s| (s.name.clone(), s))
+        .collect()
+}
+
+/// The saga's state once it has finished.
+async fn saga_finished<B: Backend>(backend: &B, id: i64) -> WorkflowState {
+    eventually("the saga finishes", Duration::from_secs(20), || async {
+        !matches!(
+            progress(backend, id).await.workflow.state,
+            WorkflowState::Running | WorkflowState::Compensating
+        )
+    })
+    .await;
+    progress(backend, id).await.workflow.state
+}
+
+async fn a_saga_whose_steps_all_complete_completes_and_drops_its_compensations<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("book-trip")
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 0 })
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 0 })
+        .step(Book { millis: 0 })
+        .no_compensate()
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let engine = saga_engine(backend.clone(), "sagas", HOUR);
+
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Completed
+    );
+    let j = saga_jobs(&backend, wf.id).await;
+    for step in ["1", "2", "3"] {
+        assert_eq!(j[step].state, JobState::Completed, "step {step}");
+    }
+    for comp in ["compensate-1", "compensate-2"] {
+        assert_eq!(
+            (j[comp].state, j[comp].attempt),
+            (JobState::Cancelled, 0),
+            "{comp} never ran"
+        );
+    }
+    assert_eq!(h.saga_steps(wf.id).await, ["completed"; 3]);
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_failed_step_rolls_the_saga_back_at_once_in_reverse_order<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("book-trip")
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 50 })
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 50 })
+        .step(StepFails)
+        .compensate(Book { millis: 0 })
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let engine = saga_engine(backend.clone(), "sagas", HOUR);
+
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Compensated
+    );
+    let j = saga_jobs(&backend, wf.id).await;
+    assert_eq!(j["3"].state, JobState::Discarded);
+    assert_eq!(j["compensate-2"].state, JobState::Completed);
+    assert_eq!(j["compensate-1"].state, JobState::Completed);
+    assert!(
+        j["compensate-1"].attempted_at.unwrap() >= j["compensate-2"].completed_at.unwrap(),
+        "step 2 is undone before step 1"
+    );
+    assert_eq!(
+        (j["compensate-3"].state, j["compensate-3"].attempt),
+        (JobState::Cancelled, 0),
+        "the failed step has nothing to undo"
+    );
+    assert_eq!(
+        h.saga_steps(wf.id).await,
+        ["compensated", "compensated", "failed"]
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_parked_or_dropped_compensation_cannot_be_retried<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("book-trip")
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 0 })
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let comp = saga_jobs(&backend, wf.id).await["compensate-1"].job_id;
+
+    // Before the saga runs, its compensation is parked.
+    assert!(!backend.retry_job(comp).await.unwrap());
+    let parked = backend.job(comp).await.unwrap().unwrap();
+    assert_eq!(parked.state, JobState::Pending, "still parked");
+
+    // Once it has completed, its compensation is dropped and stays so.
+    let engine = saga_engine(backend.clone(), "sagas", HOUR);
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Completed
+    );
+    assert!(!backend.retry_job(comp).await.unwrap());
+    let dropped = backend.job(comp).await.unwrap().unwrap();
+    assert_eq!(dropped.state, JobState::Cancelled);
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_rolled_back_saga_cannot_be_retried_forward<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("book-trip")
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 0 })
+        .step(StepFails)
+        .no_compensate()
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let engine = saga_engine(backend.clone(), "sagas", Duration::from_millis(100));
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Compensated
+    );
+
+    let failed = saga_jobs(&backend, wf.id).await["2"].job_id;
+    assert!(!backend.retry_job(failed).await.unwrap());
+    let job = backend.job(failed).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::Discarded);
+    assert_eq!(
+        progress(&backend, wf.id).await.workflow.state,
+        WorkflowState::Compensated
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_failed_compensation_does_not_stop_the_rest<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("book-trip")
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 0 })
+        .step(Book { millis: 0 })
+        .compensate(StepFails)
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 0 })
+        .step(StepFails)
+        .no_compensate()
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let engine = saga_engine(backend.clone(), "sagas", Duration::from_millis(100));
+
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Failed,
+        "the rollback is partial"
+    );
+    let j = saga_jobs(&backend, wf.id).await;
+    assert_eq!(j["compensate-3"].state, JobState::Completed);
+    assert_eq!(j["compensate-2"].state, JobState::Discarded);
+    assert_eq!(
+        j["compensate-1"].state,
+        JobState::Completed,
+        "step 1 is still undone"
+    );
+    assert_eq!(
+        h.saga_steps(wf.id).await,
+        [
+            "compensated",
+            "compensation_failed",
+            "compensated",
+            "failed"
+        ]
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn retrying_a_failed_compensation_finishes_the_rollback<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("book-trip")
+        .step(Book { millis: 0 })
+        .compensate(FailsUntilFixed)
+        .step(StepFails)
+        .no_compensate()
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let engine = saga_engine(backend.clone(), "sagas", Duration::from_millis(100));
+    assert_eq!(saga_finished(&backend, wf.id).await, WorkflowState::Failed);
+
+    let comp = saga_jobs(&backend, wf.id).await["compensate-1"].job_id;
+    h.fix(comp).await;
+    assert!(backend.retry_job(comp).await.unwrap());
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Compensated
+    );
+    assert_eq!(h.saga_steps(wf.id).await, ["compensated", "failed"]);
+    assert_eq!(
+        saga_jobs(&backend, wf.id).await["2"].state,
+        JobState::Discarded,
+        "not run again"
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_saga_without_compensations_whose_step_is_cancelled_is_rolled_back<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("notify")
+        .step(Book { millis: 0 })
+        .no_compensate()
+        .step(CancelsItself)
+        .no_compensate()
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let engine = saga_engine(backend.clone(), "sagas", Duration::from_millis(100));
+
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Compensated
+    );
+    assert_eq!(h.saga_steps(wf.id).await, ["completed", "failed"]);
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn cancelling_a_saga_undoes_its_completed_steps<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("book-trip")
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 0 })
+        .step(Elsewhere)
+        .compensate(Book { millis: 0 })
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let engine = saga_engine(backend.clone(), "sagas", Duration::from_millis(100));
+    eventually("step 1 completes", Duration::from_secs(10), || async {
+        saga_jobs(&backend, wf.id).await["1"].state == JobState::Completed
+    })
+    .await;
+
+    assert!(h.cancel_saga(wf.id, Some("changed my mind")).await);
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Compensated
+    );
+    let j = saga_jobs(&backend, wf.id).await;
+    assert_eq!(j["2"].state, JobState::Cancelled);
+    assert_eq!(j["2"].errors[0]["error"], "changed my mind");
+    assert_eq!(
+        j["compensate-1"].state,
+        JobState::Completed,
+        "step 1 is undone"
+    );
+    assert_eq!(
+        (j["compensate-2"].state, j["compensate-2"].attempt),
+        (JobState::Cancelled, 0),
+        "step 2 never ran"
+    );
+    assert!(
+        !h.cancel_saga(wf.id, None).await,
+        "a finished saga isn't cancelled"
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn cancelling_a_saga_waits_for_its_running_step_then_undoes_it<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("book-trip")
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 0 })
+        .step(Book { millis: 500 })
+        .compensate(Book { millis: 0 })
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 0 })
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let engine = saga_engine(backend.clone(), "sagas", HOUR);
+    eventually("step 2 runs", Duration::from_secs(10), || async {
+        saga_jobs(&backend, wf.id).await["2"].state == JobState::Executing
+    })
+    .await;
+
+    assert!(h.cancel_saga(wf.id, None).await);
+    assert_eq!(
+        progress(&backend, wf.id).await.workflow.state,
+        WorkflowState::Compensating
+    );
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Compensated
+    );
+    let j = saga_jobs(&backend, wf.id).await;
+    assert_eq!(
+        j["2"].state,
+        JobState::Completed,
+        "the running step finished"
+    );
+    assert_eq!((j["3"].state, j["3"].attempt), (JobState::Cancelled, 0));
+    assert_eq!(
+        j["compensate-2"].state,
+        JobState::Completed,
+        "and was undone"
+    );
+    assert!(j["compensate-1"].attempted_at.unwrap() >= j["compensate-2"].completed_at.unwrap());
+    assert_eq!(
+        h.saga_steps(wf.id).await,
+        ["compensated", "compensated", "failed"]
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_sweep_during_a_rollback_leaves_it_alone<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    // Step 3's compensation runs until the sweeps are over.
+    let gate = uuid::Uuid::new_v4().to_string();
+    let wf = Saga::new("book-trip")
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 0 })
+        .step(Book { millis: 0 })
+        .compensate(Book { millis: 0 })
+        .step(Book { millis: 0 })
+        .compensate(Gated { gate: gate.clone() })
+        .step(StepFails)
+        .no_compensate()
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let engine = saga_engine(backend.clone(), "sagas", HOUR);
+    eventually(
+        "step 3's compensation runs",
+        Duration::from_secs(10),
+        || async { saga_jobs(&backend, wf.id).await["compensate-3"].state == JobState::Executing },
+    )
+    .await;
+
+    // The steps before it wait their turn.
+    let states = |p: WorkflowProgress| {
+        p.steps
+            .into_iter()
+            .map(|s| (s.name, s.state, s.attempt))
+            .collect::<Vec<_>>()
+    };
+    let before = (
+        h.saga_steps(wf.id).await,
+        states(progress(&backend, wf.id).await),
+    );
+    assert_eq!(
+        before.0,
+        ["completed", "completed", "compensating", "failed"]
+    );
+    assert_eq!(
+        saga_jobs(&backend, wf.id).await["compensate-2"].state,
+        JobState::Pending
+    );
+    // Resolvers sweep a few times meanwhile.
+    let resolver = backend.start_resolver(Duration::from_millis(20));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    resolver.abort();
+    assert_eq!(
+        (
+            h.saga_steps(wf.id).await,
+            states(progress(&backend, wf.id).await)
+        ),
+        before,
+        "the sweeps changed nothing"
+    );
+
+    open_gate(&gate);
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Compensated
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+/// Two engines (and their resolvers) on one store run several sagas' rollbacks: each
+/// compensation runs once, and only once the one after it has ended.
+async fn two_engines_release_each_compensation_once_in_reverse_order<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let mut sagas = Vec::new();
+    for _ in 0..4 {
+        let wf = Saga::new("book-trip")
+            .step(Book { millis: 0 })
+            .compensate(Book { millis: 30 })
+            .step(Book { millis: 0 })
+            .compensate(Book { millis: 30 })
+            .step(Book { millis: 0 })
+            .compensate(Book { millis: 30 })
+            .step(StepFails)
+            .no_compensate()
+            .run(backend.pool())
+            .await
+            .unwrap();
+        sagas.push(wf.id);
+    }
+    let (a, b) = (
+        saga_engine(h.backend(), "a", Duration::from_millis(20)),
+        saga_engine(h.backend(), "b", Duration::from_millis(20)),
+    );
+    for &id in &sagas {
+        assert_eq!(
+            saga_finished(&backend, id).await,
+            WorkflowState::Compensated
+        );
+        let j = saga_jobs(&backend, id).await;
+        for comp in ["compensate-1", "compensate-2", "compensate-3"] {
+            assert_eq!(
+                (j[comp].state, j[comp].attempt),
+                (JobState::Completed, 1),
+                "saga {id}: {comp} ran once"
+            );
+        }
+        for (earlier, later) in [
+            ("compensate-1", "compensate-2"),
+            ("compensate-2", "compensate-3"),
+        ] {
+            assert!(
+                j[earlier].attempted_at.unwrap() >= j[later].completed_at.unwrap(),
+                "saga {id}: {earlier} starts after {later} ended"
+            );
+        }
+        assert_eq!(
+            h.saga_steps(id).await,
+            ["compensated", "compensated", "compensated", "failed"]
+        );
+    }
+    a.shutdown(Duration::from_secs(1)).await;
+    b.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+/// A step rescued and discarded doesn't move its saga on (the rescue doesn't): only the
+/// resolver's sweep rolls it back.
+async fn only_the_resolver_rolls_back_a_saga_whose_step_was_rescued_then_discarded<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    // Snoozes has one attempt: rescued, it's discarded.
+    let wf = Saga::new("rescued")
+        .step(Report)
+        .compensate(Report)
+        .step(Snoozes)
+        .no_compensate()
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let first = backend.claim("default", "node", 10).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(backend.complete(&first[0], None).await.unwrap());
+    let second = backend.claim("default", "lost-node", 10).await.unwrap();
+    assert_eq!(second.len(), 1);
+    backend
+        .heartbeat("lost-node", &["default".into()])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let rescued = backend
+        .rescue(Duration::from_millis(20), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(rescued.len(), 1);
+    let left = saga_jobs(&backend, wf.id).await;
+    assert_eq!(left["2"].state, JobState::Discarded);
+    assert_eq!(
+        left["compensate-1"].state,
+        JobState::Pending,
+        "still parked"
+    );
+    assert_eq!(
+        progress(&backend, wf.id).await.workflow.state,
+        WorkflowState::Running
+    );
+    assert_eq!(h.saga_steps(wf.id).await, ["completed", "pending"]);
+    assert!(backend
+        .claim("default", "node", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Two engines' resolvers on one store sweep at once.
+    let other = h.backend();
+    let resolvers = [
+        backend.start_resolver(Duration::from_millis(20)),
+        other.start_resolver(Duration::from_millis(20)),
+    ];
+    eventually(
+        "a resolver releases the compensation",
+        Duration::from_secs(10),
+        || async { saga_jobs(&backend, wf.id).await["compensate-1"].state == JobState::Available },
+    )
+    .await;
+    assert_eq!(
+        progress(&backend, wf.id).await.workflow.state,
+        WorkflowState::Compensating
+    );
+    assert_eq!(h.saga_steps(wf.id).await, ["compensating", "failed"]);
+    let comp = backend.claim("default", "node", 10).await.unwrap();
+    assert_eq!(comp.len(), 1, "released once");
+    // Further sweeps don't release it again while it runs.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(backend
+        .claim("default", "node", 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(backend.complete(&comp[0], None).await.unwrap());
+    assert_eq!(
+        saga_finished(&backend, wf.id).await,
+        WorkflowState::Compensated
+    );
+    resolvers.iter().for_each(|r| r.abort());
+    assert_eq!(h.saga_steps(wf.id).await, ["compensated", "failed"]);
+    h.finish().await;
+}
+
+/// Once a rollback has begun, no step runs again: a retry of the failed step, or of a step
+/// cancelled by it, is refused, as is one of a compensation it hasn't reached.
+async fn no_retry_runs_a_saga_forward_once_its_rollback_has_begun<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("book-trip")
+        .step(Report)
+        .compensate(Report)
+        .step(Report)
+        .compensate(Report)
+        .step(StepFails)
+        .no_compensate()
+        .step(Report)
+        .compensate(Report)
+        .run(backend.pool())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let claimed = backend.claim("default", "node", 10).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(backend.complete(&claimed[0], None).await.unwrap());
+    }
+    let failing = backend.claim("default", "node", 10).await.unwrap();
+    assert!(backend
+        .error(
+            &failing[0],
+            ErrorKind::Error,
+            "step failed",
+            chrono::Utc::now()
+        )
+        .await
+        .unwrap());
+    // Step 2's compensation is released; step 1's waits for it.
+    let j = saga_jobs(&backend, wf.id).await;
+    assert_eq!(
+        progress(&backend, wf.id).await.workflow.state,
+        WorkflowState::Compensating
+    );
+    assert_eq!(
+        (j["3"].state, j["4"].state),
+        (JobState::Discarded, JobState::Cancelled)
+    );
+    assert_eq!(j["compensate-2"].state, JobState::Available);
+    assert_eq!(j["compensate-1"].state, JobState::Pending);
+    for (step, why) in [
+        ("3", "the failed step"),
+        ("4", "a step the rollback cancelled"),
+        ("compensate-1", "a compensation not yet reached"),
+        ("compensate-4", "a dropped compensation"),
+    ] {
+        assert!(
+            !backend.retry_job(j[step].job_id).await.unwrap(),
+            "{why} isn't retried"
+        );
+    }
+    assert_eq!(
+        saga_jobs(&backend, wf.id)
+            .await
+            .into_iter()
+            .map(|(n, s)| (n, s.state))
+            .collect::<HashMap<_, _>>(),
+        j.iter().map(|(n, s)| (n.clone(), s.state)).collect(),
+        "nothing moved"
+    );
+
+    // The rollback carries on as before.
+    for next in ["compensate-2", "compensate-1"] {
+        let claimed = backend.claim("default", "node", 10).await.unwrap();
+        assert_eq!(
+            claimed.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [j[next].job_id]
+        );
+        assert!(backend.complete(&claimed[0], None).await.unwrap());
+    }
+    assert_eq!(
+        progress(&backend, wf.id).await.workflow.state,
+        WorkflowState::Compensated
+    );
+    assert_eq!(
+        h.saga_steps(wf.id).await,
+        ["compensated", "compensated", "failed", "failed"]
+    );
+    assert!(backend
+        .claim("default", "node", 10)
+        .await
+        .unwrap()
+        .is_empty());
+    h.finish().await;
+}
+
+async fn a_rolled_back_saga_is_pruned_with_its_steps<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let wf = Saga::new("book-trip")
+        .step(Report)
+        .compensate(Report)
+        .step(StepFails)
+        .compensate(Report)
+        .run(backend.pool())
+        .await
+        .unwrap();
+    // A saga still running keeps its rows.
+    let running = Saga::new("running")
+        .step(Elsewhere)
+        .compensate(Report)
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let first = backend.claim("default", "node", 10).await.unwrap();
+    assert!(backend.complete(&first[0], None).await.unwrap());
+    let second = backend.claim("default", "node", 10).await.unwrap();
+    assert!(backend
+        .error(
+            &second[0],
+            ErrorKind::Error,
+            "step failed",
+            chrono::Utc::now()
+        )
+        .await
+        .unwrap());
+    let comp = backend.claim("default", "node", 10).await.unwrap();
+    assert!(backend.complete(&comp[0], None).await.unwrap());
+    assert_eq!(
+        progress(&backend, wf.id).await.workflow.state,
+        WorkflowState::Compensated
+    );
+    assert_eq!(h.saga_rows().await, 3);
+    assert_eq!(h.rows().await, (1, 4 + 2));
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        backend.prune(Duration::from_millis(10), 100).await.unwrap(),
+        4
+    );
+    assert!(Workflow::progress(backend.pool(), wf.id, None)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        h.saga_rows().await,
+        1,
+        "only the running saga's step is left"
+    );
+    assert_eq!(h.rows().await, (0, 2));
+    assert_eq!(progress(&backend, running.id).await.steps.len(), 2);
+    h.finish().await;
+}
+
+async fn a_saga_is_inserted_in_the_callers_transaction<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let mut tx = h.begin(&backend).await;
+    let committed = Saga::new("kept")
+        .step(Report)
+        .compensate(Report)
+        .step(Report)
+        .no_compensate()
+        .run(&mut tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let kept = progress(&backend, committed.id).await;
+    assert_eq!(kept.steps.len(), 3);
+    assert_eq!(h.saga_steps(committed.id).await, ["pending", "pending"]);
+    assert_eq!(h.rows().await, (1, 3));
+
+    let mut tx = h.begin(&backend).await;
+    let rolled_back = Saga::new("dropped")
+        .step(Report)
+        .compensate(Report)
+        .step(Report)
+        .compensate(Report)
+        .run(&mut tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(Workflow::progress(backend.pool(), rolled_back.id, None)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(h.rows().await, (1, 3), "nothing of it is left");
+    assert_eq!(h.saga_rows().await, 2);
+
+    // The saga that was kept runs to the end.
+    let engine = engine(backend.clone());
+    assert_eq!(
+        saga_finished(&backend, committed.id).await,
+        WorkflowState::Completed
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+/// Pruning deletes a finished saga's steps itself, on a connection that doesn't enforce foreign
+/// keys too (`Sqlite::new` takes any pool), where the cascade wouldn't.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn pruning_a_saga_without_foreign_keys_deletes_its_steps() {
+    deadline(pruned_saga_steps_go_without_foreign_keys()).await
+}
+
+#[cfg(feature = "sqlite")]
+async fn pruned_saga_steps_go_without_foreign_keys() {
+    let h = SqliteHarness::start().await.expect("SQLite needs no setup");
+    let options =
+        h.0.to_str()
+            .unwrap()
+            .parse::<sqlx::sqlite::SqliteConnectOptions>()
+            .unwrap()
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5))
+            .foreign_keys(false);
+    let backend = ishikari::Sqlite::new(
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(options)
+            .await
+            .unwrap(),
+    );
+    let enforced: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+        .fetch_one(backend.pool())
+        .await
+        .unwrap();
+    assert_eq!(enforced, 0, "foreign keys are off");
+    let wf = Saga::new("book-trip")
+        .step(Report)
+        .compensate(Report)
+        .step(StepFails)
+        .no_compensate()
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let first = backend.claim("default", "node", 10).await.unwrap();
+    assert!(backend.complete(&first[0], None).await.unwrap());
+    let second = backend.claim("default", "node", 10).await.unwrap();
+    assert!(backend
+        .error(
+            &second[0],
+            ErrorKind::Error,
+            "step failed",
+            chrono::Utc::now()
+        )
+        .await
+        .unwrap());
+    let comp = backend.claim("default", "node", 10).await.unwrap();
+    assert!(backend.complete(&comp[0], None).await.unwrap());
+    assert_eq!(
+        progress(&backend, wf.id).await.workflow.state,
+        WorkflowState::Compensated
+    );
+    let saga_rows = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ishikari_saga_steps")
+            .fetch_one(backend.pool())
+            .await
+            .unwrap()
+    };
+    assert_eq!(saga_rows().await, 2);
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        backend.prune(Duration::from_millis(10), 100).await.unwrap(),
+        3
+    );
+    assert!(Workflow::progress(backend.pool(), wf.id, None)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(saga_rows().await, 0, "its saga steps went with it");
+    backend.pool().close().await;
+    h.finish().await;
 }

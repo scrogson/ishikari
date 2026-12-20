@@ -16,8 +16,10 @@
 //! [`Pipeline`](crate::workflows::Pipeline)s and [`Dag`](crate::workflows::Dag)s run here too
 //! (`workflows.rs`): a step's end releases or cancels the steps waiting for it, and finishes its
 //! workflow, in the transaction that ends it, and the resolver sweeps up what a job left
-//! behind. [`Saga`](crate::workflows::Saga)s, definition runs and secrets are Postgres-only:
-//! their types take Postgres connections.
+//! behind. So do [`Saga`](crate::workflows::Saga)s (`sagas.rs`): a step's end moves its saga
+//! on, rolling it back in the same transaction when the step failed, and
+//! [`Sqlite::cancel_saga`] cancels one. Definition runs and secrets are Postgres-only: their
+//! types take Postgres connections.
 
 use crate::{Backend, ErrorKind, Inserted, Job, JobState, PausedQueue};
 use chrono::{DateTime, Utc};
@@ -29,6 +31,7 @@ use tokio::{sync::Notify, task::JoinHandle};
 use tracing::debug;
 
 mod crons;
+mod sagas;
 mod workflows;
 
 /// The Postgres version this schema matches, kept in `PRAGMA user_version`.
@@ -452,6 +455,12 @@ impl Backend for Sqlite {
                  scheduled_at = ?2, discarded_at = NULL, cancelled_at = NULL \
              WHERE id = ?1 \
                AND state IN ('discarded', 'cancelled', 'retryable', 'executing', 'scheduled') \
+               AND NOT EXISTS (SELECT 1 FROM ishikari_saga_steps s \
+                               JOIN ishikari_workflows w ON w.id = s.workflow_id \
+                               WHERE s.job_id = ishikari_jobs.id AND w.state <> 'running') \
+               AND NOT EXISTS (SELECT 1 FROM ishikari_saga_steps s \
+                               WHERE s.compensation_job_id = ishikari_jobs.id \
+                                 AND s.state NOT IN ('compensating', 'compensation_failed')) \
              RETURNING workflow_id",
         )
         .bind(id)

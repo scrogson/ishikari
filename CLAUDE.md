@@ -82,10 +82,10 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   - pruning;
   - releasing unique keys.
 - **`database.rs`**: `JobDatabase`, sealed (`sqlx::Postgres`, `sqlx::Sqlite`): the database of
-  a caller's connection or transaction, which `insert*`, `Pipeline::run`, `Dag::run` and
-  `Workflow::progress` are generic over. Its crate-internal `Store` inserts job rows, a workflow's
-  `Plan`, and reads progress; Postgres's impl is in `workflows/store.rs`, SQLite's in
-  `sqlite/workflows.rs`.
+  a caller's connection or transaction, which `insert*`, `Pipeline::run`, `Dag::run`,
+  `Saga::run` and `Workflow::progress` are generic over. Its crate-internal `Store` inserts job
+  rows, a workflow's `Plan` and a saga's `SagaPlan`, and reads progress; Postgres's impl is in
+  `workflows/store.rs`, SQLite's in `sqlite/workflows.rs` (sagas: `sqlite/sagas.rs`).
 - **`backend.rs`**: the `Backend` trait (`type Db: JobDatabase`): the statements the engine, queues, stager, rescuer and pruner run, plus the
   Postgres-shaped services (`listen`, `start_resolver`, `run_crons`). Sealed. `Engine`, `Queue`
   and `Stager` are plain types: they hold an `Arc<dyn Storage>`, `Storage` being the crate-internal,
@@ -99,8 +99,10 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   each slot checked and inserted in one `BEGIN IMMEDIATE` transaction).
   `sqlite/workflows.rs`: pipelines and DAGs (a step's end releases, cancels or revives the
   steps waiting for it, and finishes its workflow, in the `BEGIN IMMEDIATE` transaction that
-  writes it) and the resolver's sweep; sagas, definition runs and secrets stay Postgres-only
-  (their types take Postgres connections). Multi-statement writes, and claims, use
+  writes it) and the resolver's sweep. `sqlite/sagas.rs`: sagas, moved on and rolled back in
+  that same transaction (Postgres's `saga.rs`, statement for statement), swept by the resolver,
+  and `Sqlite::cancel_saga`. Definition runs and secrets stay Postgres-only (their types take
+  Postgres connections). Multi-statement writes, and claims, use
   `Sqlite::write_tx`. `ishikari/tests/backends.rs` runs each scenario on every backend.
 - **`queue.rs`**: a loop per queue, claiming on each poll, when the engine's listener wakes it, and
   as slots free up while jobs wait. It tracks running jobs in a `JoinSet` (which bounds
@@ -130,7 +132,7 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
     them);
   - `Workflow::progress`;
   - `store.rs`: the `Plan` a workflow is inserted from (the steps' rows and upstreams), and
-    Postgres's `JobDatabase` statements. `Saga` is Postgres's alone.
+    Postgres's `JobDatabase` statements (a saga's `SagaPlan` too).
 - **`dependencies/`**: dependency rows and the `DependencyResolver`, a safety-net sweep for
   workflows, sagas and definition runs a job left behind (one rescued and discarded).
 - **`execution/`**: workflow definitions run by the admin (YAML/JSON node graphs): `NodeTypes`

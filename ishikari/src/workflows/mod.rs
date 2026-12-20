@@ -50,7 +50,7 @@ mod dag;
 pub mod error;
 mod pipeline;
 mod saga;
-mod step;
+pub(crate) mod step;
 pub(crate) mod store;
 mod workflow;
 

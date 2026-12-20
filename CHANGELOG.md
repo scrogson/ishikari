@@ -23,7 +23,7 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
   Otherwise the job can land in tables on the search path that no engine reads.
 - `insert`, `insert_with` and `insert_all` take a connection or transaction of either database
   (`A::Database: ishikari::JobDatabase`, sealed: Postgres, and SQLite with the feature), as
-  `Pipeline::run`, `Dag::run` and `Workflow::progress` do. Concrete call sites are unchanged; in
+  `Pipeline::run`, `Dag::run`, `Saga::run` and `Workflow::progress` do. Concrete call sites are unchanged; in
   code generic over the database, pass `&mut tx` rather than `&mut *tx`. On SQLite, a job given a schema is refused (it has none) rather than put
   where no engine on that schema would run it, and `insert_all` is all or none.
 - `Engine::storage` is gone. Keep the `Postgres` (or `Sqlite`) you started the engine with: it is
@@ -39,7 +39,8 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
 - A SQLite backend, behind the `sqlite` feature (`ishikari::Sqlite`), for one host: embedded apps,
   CLIs, tests and small deployments. Plain jobs, retries, scheduling, uniqueness, pausing, rescue,
   crons (an engine's own, and entries kept with `Crons::of(&sqlite)`), pipelines, DAGs and their
-  progress work; sagas, definition runs and secrets don't yet. `Sqlite::connect(path)` then
+  progress work, and so do sagas (rolled back in the transaction that ends their step, and
+  `Sqlite::cancel_saga`); definition runs and secrets don't yet. `Sqlite::connect(path)` then
   `migrate()`, and `Engine::builder(..).start(sqlite)`.
 - Queues can be paused and resumed while engines run: `Postgres::pause_queue`, `resume_queue`,
   `is_queue_paused` and `paused_queues`, and `Engine::pause_queue`, `resume_queue` and `paused_queues`. No node
