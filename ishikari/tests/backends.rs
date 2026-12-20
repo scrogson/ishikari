@@ -6,7 +6,10 @@ mod common;
 
 use common::{eventually, TestDb};
 use ishikari::prelude::*;
-use ishikari::{Backend, Cron, Engine, InsertOpts, JobState, Postgres, Queue, Unique};
+use ishikari::{
+    Backend, Cron, CronEntry, Crons, Engine, InsertOpts, JobState, Postgres, Queue, StoredCron,
+    Unique,
+};
 use std::time::Duration;
 
 /// A fresh, migrated store of one backend, and how to look inside it.
@@ -17,6 +20,41 @@ trait Harness: Sized {
     async fn start() -> Option<Self>;
     fn backend(&self) -> Self::B;
     async fn finish(self);
+
+    /// `Crons` has each backend's methods, not methods generic over the backend.
+    async fn put_cron(&self, entry: &CronEntry) -> StoredCron;
+    async fn get_cron(&self, name: &str) -> Option<StoredCron>;
+    async fn delete_cron(&self, name: &str) -> bool;
+    async fn pause_cron(&self, name: &str) -> bool;
+    async fn resume_cron(&self, name: &str) -> bool;
+    async fn crons_by_prefix(&self, prefix: &str) -> Vec<StoredCron>;
+}
+
+/// `Harness`'s cron methods, the same for each backend's `Crons`.
+macro_rules! cron_shims {
+    () => {
+        async fn put_cron(&self, entry: &CronEntry) -> StoredCron {
+            Crons::of(&self.backend()).put(entry).await.unwrap()
+        }
+        async fn get_cron(&self, name: &str) -> Option<StoredCron> {
+            Crons::of(&self.backend()).get(name).await.unwrap()
+        }
+        async fn delete_cron(&self, name: &str) -> bool {
+            Crons::of(&self.backend()).delete(name).await.unwrap()
+        }
+        async fn pause_cron(&self, name: &str) -> bool {
+            Crons::of(&self.backend()).pause(name).await.unwrap()
+        }
+        async fn resume_cron(&self, name: &str) -> bool {
+            Crons::of(&self.backend()).resume(name).await.unwrap()
+        }
+        async fn crons_by_prefix(&self, prefix: &str) -> Vec<StoredCron> {
+            Crons::of(&self.backend())
+                .list_by_prefix(prefix)
+                .await
+                .unwrap()
+        }
+    };
 }
 
 struct PostgresHarness(TestDb);
@@ -35,6 +73,8 @@ impl Harness for PostgresHarness {
     async fn finish(self) {
         self.0.finish().await
     }
+
+    cron_shims!();
 }
 
 #[cfg(feature = "sqlite")]
@@ -71,6 +111,8 @@ impl Harness for SqliteHarness {
             let _ = std::fs::remove_file(path);
         }
     }
+
+    cron_shims!();
 }
 
 #[ishikari::job]
@@ -328,17 +370,17 @@ async fn a_job_whose_node_stopped_is_rescued<H: Harness>() {
     h.finish().await;
 }
 
-/// The slots of the `tick` cron's jobs, in id order. Ids are scanned from 1 (each store is fresh)
+/// The slots of the cron `name`'s jobs, in id order. Ids are scanned from 1 (each store is fresh)
 /// until 50 in a row are missing: a unique insert that found its slot taken uses up an id on
 /// Postgres, and can retry, so gaps are expected.
-async fn tick_slots<B: Backend>(backend: &B) -> Vec<String> {
+async fn cron_slots<B: Backend>(backend: &B, name: &str) -> Vec<String> {
     let (mut slots, mut missing, mut id) = (Vec::new(), 0, 1);
     while missing < 50 {
         match backend.job(id).await.unwrap() {
             Some(job) => {
                 missing = 0;
                 let meta = job.meta.unwrap_or_default();
-                if meta["cron"] == "tick" {
+                if meta["cron"] == name {
                     slots.push(meta["slot"].as_str().unwrap().to_string());
                 }
             }
@@ -366,10 +408,10 @@ async fn two_engines_insert_each_cron_slot_once<H: Harness>() {
     eventually(
         "cron slots are inserted",
         Duration::from_secs(30),
-        || async { tick_slots(&backend).await.len() >= 5 },
+        || async { cron_slots(&backend, "tick").await.len() >= 5 },
     )
     .await;
-    let mut slots = tick_slots(&backend).await;
+    let mut slots = cron_slots(&backend, "tick").await;
     let count = slots.len();
     slots.sort();
     slots.dedup();
@@ -402,6 +444,153 @@ async fn finished_jobs_are_pruned_after_a_while<H: Harness>() {
     h.finish().await;
 }
 
+/// An engine that runs no queue, so each cron slot's job stays to be counted, and checks the
+/// stored entries every 100ms.
+fn cron_engine<B: Backend>(backend: B) -> Engine<B> {
+    Engine::builder("crons")
+        .cron_interval(Duration::from_millis(100))
+        .cron_catch_up(Duration::from_secs(3))
+        .start(backend)
+}
+
+fn every_second(name: &str) -> CronEntry {
+    CronEntry::new(name, "* * * * * *", &Report).unwrap()
+}
+
+fn after(slots: &[String], at: chrono::DateTime<chrono::Utc>) -> bool {
+    slots
+        .iter()
+        .all(|slot| slot.parse::<chrono::DateTime<chrono::Utc>>().unwrap() > at)
+}
+
+/// How long to watch that an entry inserts no more slots: several of its (one a second).
+const QUIET: Duration = Duration::from_millis(2500);
+
+async fn a_stored_cron_put_while_engines_run_inserts_its_slots<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = cron_engine(h.backend());
+    let backend = h.backend();
+    let put = h.put_cron(&every_second("stored")).await;
+    eventually(
+        "stored cron slots are inserted",
+        Duration::from_secs(30),
+        || async { cron_slots(&backend, "stored").await.len() >= 3 },
+    )
+    .await;
+    let mut slots = cron_slots(&backend, "stored").await;
+    assert!(
+        after(&slots, put.updated_at()),
+        "no slot from before the put"
+    );
+    let count = slots.len();
+    slots.sort();
+    slots.dedup();
+    assert_eq!(slots.len(), count, "no slot twice");
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_deleted_stored_cron_inserts_no_more_slots<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = cron_engine(h.backend());
+    let backend = h.backend();
+    h.put_cron(&every_second("stored")).await;
+    eventually(
+        "a stored cron slot is inserted",
+        Duration::from_secs(30),
+        || async { !cron_slots(&backend, "stored").await.is_empty() },
+    )
+    .await;
+    assert!(h.delete_cron("stored").await);
+    let count = cron_slots(&backend, "stored").await.len();
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(cron_slots(&backend, "stored").await.len(), count);
+    assert!(!h.delete_cron("stored").await, "already deleted");
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_paused_stored_cron_inserts_nothing_until_resumed<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = cron_engine(h.backend());
+    let backend = h.backend();
+    h.put_cron(&every_second("stored")).await;
+    eventually(
+        "a stored cron slot is inserted",
+        Duration::from_secs(30),
+        || async { !cron_slots(&backend, "stored").await.is_empty() },
+    )
+    .await;
+    assert!(h.pause_cron("stored").await);
+    let paused = h.get_cron("stored").await.unwrap();
+    assert!(paused.paused());
+    let before = cron_slots(&backend, "stored").await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(cron_slots(&backend, "stored").await, before);
+
+    assert!(h.resume_cron("stored").await);
+    let resumed = h.get_cron("stored").await.unwrap();
+    assert!(!resumed.paused());
+    eventually(
+        "the resumed cron inserts slots again",
+        Duration::from_secs(30),
+        || async { cron_slots(&backend, "stored").await.len() > before.len() },
+    )
+    .await;
+    // None of those while it was paused is caught up.
+    let slots = cron_slots(&backend, "stored").await;
+    assert!(after(&slots[before.len()..], resumed.updated_at()));
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_stored_cron_changes_only_when_put_differently<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let first = h.put_cron(&every_second("tenant-a:digest")).await;
+    let again = h.put_cron(&every_second("tenant-a:digest")).await;
+    assert_eq!(again.updated_at(), first.updated_at(), "nothing changed");
+    assert_eq!(again.inserted_at(), first.inserted_at());
+
+    let changed = h
+        .put_cron(
+            &every_second("tenant-a:digest")
+                .queue("reports")
+                .tag("daily"),
+        )
+        .await;
+    assert!(changed.updated_at() > first.updated_at());
+    assert_eq!(changed.inserted_at(), first.inserted_at());
+    assert_eq!(
+        (changed.queue(), changed.tags()),
+        ("reports", &["daily".to_string()][..])
+    );
+
+    assert!(h.pause_cron("tenant-a:digest").await);
+    let paused = h.get_cron("tenant-a:digest").await.unwrap();
+    assert!(paused.updated_at() > changed.updated_at());
+    assert!(!h.pause_cron("missing").await);
+    let put = h
+        .put_cron(
+            &every_second("tenant-a:digest")
+                .queue("reports")
+                .tag("daily"),
+        )
+        .await;
+    assert!(put.paused(), "a paused entry stays paused");
+    assert_eq!(put.updated_at(), paused.updated_at());
+
+    h.put_cron(&every_second("Tenant-A:other")).await;
+    h.put_cron(&every_second("tenant-b:digest")).await;
+    let names: Vec<_> = h
+        .crons_by_prefix("tenant-a:")
+        .await
+        .iter()
+        .map(|c| c.name().to_string())
+        .collect();
+    assert_eq!(names, ["tenant-a:digest"]);
+    h.finish().await;
+}
+
 macro_rules! scenarios {
     ($($name:ident),* $(,)?) => {
         mod postgres {
@@ -429,4 +618,8 @@ scenarios!(
     a_job_whose_node_stopped_is_rescued,
     finished_jobs_are_pruned_after_a_while,
     two_engines_insert_each_cron_slot_once,
+    a_stored_cron_put_while_engines_run_inserts_its_slots,
+    a_deleted_stored_cron_inserts_no_more_slots,
+    a_paused_stored_cron_inserts_nothing_until_resumed,
+    a_stored_cron_changes_only_when_put_differently,
 );
