@@ -29,14 +29,17 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
 - `Engine::storage` is gone. Keep the `Postgres` (or `Sqlite`) you started the engine with: it is
   `Clone`, and `Postgres::with_schema(..)` gives it the engine's schema for `Crons`, workflows and
   the job lookups.
+- `Crons`'s `put_in`, `delete_in`, `pause_in`, `resume_in` and `run_now_in` take a connection or
+  transaction of either database, as `insert_with` does; `crons.put_in(&mut tx, ..)` is unchanged.
+  `Crons::of(&backend)` makes one from the engine's `Postgres` or `Sqlite`.
 
 ### Added
 
 - A SQLite backend, behind the `sqlite` feature (`ishikari::Sqlite`), for one host: embedded apps,
   CLIs, tests and small deployments. Plain jobs, retries, scheduling, uniqueness, pausing, rescue,
-  an engine's own crons, pipelines, DAGs and their progress work; sagas, stored `Crons` entries,
-  definition runs and secrets don't yet. `Sqlite::connect(path)` then `migrate()`, and
-  `Engine::builder(..).start(sqlite)`.
+  crons (an engine's own, and entries kept with `Crons::of(&sqlite)`), pipelines, DAGs and their
+  progress work; sagas, definition runs and secrets don't yet. `Sqlite::connect(path)` then
+  `migrate()`, and `Engine::builder(..).start(sqlite)`.
 - Queues can be paused and resumed while engines run: `Postgres::pause_queue`, `resume_queue`,
   `is_queue_paused` and `paused_queues`, and `Engine::pause_queue`, `resume_queue` and `paused_queues`. No node
   claims a paused queue's jobs, which wait as available, until it's resumed; jobs already running

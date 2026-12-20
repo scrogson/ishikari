@@ -82,3 +82,24 @@ CREATE INDEX IF NOT EXISTS ishikari_job_dependencies_depends_on_idx
 
 CREATE INDEX IF NOT EXISTS ishikari_job_dependencies_pending_idx
     ON ishikari_job_dependencies (job_id) WHERE state = 'pending';
+
+-- Cron entries kept in the database (`ishikari::Crons`), Postgres's v11. `updated_at` is when the
+-- entry last changed (or was paused or resumed): no slot before it is inserted, and a slot read
+-- before it isn't. Each change moves it on by at least a microsecond, so it never repeats.
+
+CREATE TABLE IF NOT EXISTS ishikari_crons (
+    name TEXT PRIMARY KEY CHECK (length(name) > 0),
+    pattern TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    worker TEXT NOT NULL CHECK (length(worker) > 0 AND length(worker) < 128),
+    args TEXT NOT NULL CHECK (json_valid(args)),
+    queue TEXT NOT NULL CHECK (length(queue) > 0 AND length(queue) < 128),
+    priority INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(priority) = 'integer' AND priority >= 0 AND priority <= 3),
+    max_attempts INTEGER NOT NULL CHECK (typeof(max_attempts) = 'integer' AND max_attempts > 0),
+    tags TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(tags) AND json_type(tags) = 'array'),
+    catch_up TEXT NOT NULL DEFAULT 'all' CHECK (catch_up IN ('all', 'latest', 'none')),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (typeof(paused) = 'integer' AND paused IN (0, 1)),
+    inserted_at INTEGER NOT NULL CHECK (typeof(inserted_at) = 'integer'),
+    updated_at INTEGER NOT NULL CHECK (typeof(updated_at) = 'integer')
+);

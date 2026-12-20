@@ -37,6 +37,49 @@ impl PlannedStep {
 }
 
 impl Store for sqlx::Postgres {
+    fn put_cron<'a>(
+        conn: &'a mut sqlx::PgConnection,
+        schema: Option<&'a str>,
+        entry: &'a crate::CronEntry,
+    ) -> BoxFuture<'a, std::result::Result<crate::StoredCron, sqlx::Error>> {
+        Box::pin(crate::cron::postgres::put(conn, schema, entry))
+    }
+
+    fn delete_cron<'a>(
+        conn: &'a mut sqlx::PgConnection,
+        schema: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<bool, sqlx::Error>> {
+        Box::pin(crate::cron::postgres::delete(conn, schema, name))
+    }
+
+    fn set_cron_paused<'a>(
+        conn: &'a mut sqlx::PgConnection,
+        schema: Option<&'a str>,
+        name: &'a str,
+        paused: bool,
+    ) -> BoxFuture<'a, std::result::Result<bool, sqlx::Error>> {
+        Box::pin(crate::cron::postgres::set_paused(
+            conn, schema, name, paused,
+        ))
+    }
+
+    fn run_cron_now<'a>(
+        conn: &'a mut sqlx::PgConnection,
+        schema: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<Option<crate::Inserted>, sqlx::Error>> {
+        Box::pin(crate::cron::postgres::run_now(conn, schema, name))
+    }
+
+    fn read_crons<'a>(
+        conn: &'a mut sqlx::PgConnection,
+        schema: Option<&'a str>,
+        filter: crate::cron::Filter<'a>,
+    ) -> BoxFuture<'a, crate::cron::ReadCrons> {
+        Box::pin(crate::cron::postgres::read(conn, schema, filter))
+    }
+
     fn insert_row<'a>(
         conn: &'a mut sqlx::PgConnection,
         schema: Option<&'a str>,

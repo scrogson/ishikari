@@ -4,10 +4,11 @@
 //! [`Dag::run`](crate::workflows::Dag::run), [`Workflow::progress`](crate::Workflow::progress))
 //! is generic over it, so it runs on that connection's database.
 
+use crate::cron::{Filter, ReadCrons};
 use crate::insert::Row;
 use crate::workflows::store::Plan;
 use crate::workflows::{Result, Workflow, WorkflowProgress};
-use crate::{Inserted, Job};
+use crate::{CronEntry, Inserted, Job, StoredCron};
 use futures::future::BoxFuture;
 
 /// A database jobs can be kept in: `sqlx::Postgres`, and `sqlx::Sqlite` with the `sqlite`
@@ -53,5 +54,46 @@ pub(crate) mod sealed {
             id: i64,
             schema: Option<&'a str>,
         ) -> BoxFuture<'a, Result<Option<WorkflowProgress>>>;
+
+        /// Keep a cron entry (`Crons::put`).
+        #[doc(hidden)]
+        fn put_cron<'a>(
+            conn: &'a mut Self::Connection,
+            schema: Option<&'a str>,
+            entry: &'a CronEntry,
+        ) -> BoxFuture<'a, std::result::Result<StoredCron, sqlx::Error>>;
+
+        /// Delete a cron entry: whether there was one.
+        #[doc(hidden)]
+        fn delete_cron<'a>(
+            conn: &'a mut Self::Connection,
+            schema: Option<&'a str>,
+            name: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<bool, sqlx::Error>>;
+
+        /// Pause or resume a cron entry: whether there is one.
+        #[doc(hidden)]
+        fn set_cron_paused<'a>(
+            conn: &'a mut Self::Connection,
+            schema: Option<&'a str>,
+            name: &'a str,
+            paused: bool,
+        ) -> BoxFuture<'a, std::result::Result<bool, sqlx::Error>>;
+
+        /// Insert a cron entry's job now (`Crons::run_now`).
+        #[doc(hidden)]
+        fn run_cron_now<'a>(
+            conn: &'a mut Self::Connection,
+            schema: Option<&'a str>,
+            name: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<Option<Inserted>, sqlx::Error>>;
+
+        /// The cron entries `filter` picks, by name, each read or not.
+        #[doc(hidden)]
+        fn read_crons<'a>(
+            conn: &'a mut Self::Connection,
+            schema: Option<&'a str>,
+            filter: Filter<'a>,
+        ) -> BoxFuture<'a, ReadCrons>;
     }
 }
