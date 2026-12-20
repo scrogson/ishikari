@@ -15,12 +15,28 @@
 //! [`Saga`](crate::workflows::Saga)s are Postgres's alone.
 
 use super::{decode, from_us, json_text, now_us, release, Sqlite};
-use crate::workflows::store::{sealed::Store, Plan};
+use crate::database::sealed::Store;
+use crate::workflows::store::Plan;
 use crate::workflows::{Result, StepProgress, Workflow, WorkflowProgress, WorkflowState};
 use crate::JobState;
 use futures::future::BoxFuture;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Connection, Row, SqliteConnection};
+
+/// SQLite has no schemas: a job in one is refused rather than put where no engine on that
+/// schema would look.
+fn no_job_schema(schema: Option<&str>) -> std::result::Result<(), sqlx::Error> {
+    match schema {
+        Some(schema) => Err(sqlx::Error::Configuration(
+            format!(
+                "SQLite has no schemas, so a job can't be kept in {schema:?}: use a database \
+                 file of its own"
+            )
+            .into(),
+        )),
+        None => Ok(()),
+    }
+}
 
 /// SQLite has no schemas: a workflow in one is refused rather than put in the one database.
 fn no_schema(schema: Option<&str>) -> Result<()> {
@@ -76,6 +92,40 @@ fn step_from_row(row: &SqliteRow) -> std::result::Result<StepProgress, sqlx::Err
 const WORKFLOW_COLUMNS: &str = "id, name, state, metadata, inserted_at, completed_at";
 
 impl Store for sqlx::Sqlite {
+    fn insert_row<'a>(
+        conn: &'a mut SqliteConnection,
+        schema: Option<&'a str>,
+        row: crate::insert::Row,
+    ) -> BoxFuture<'a, std::result::Result<crate::Inserted, sqlx::Error>> {
+        Box::pin(async move {
+            no_job_schema(schema)?;
+            super::insert_row(conn, &row).await
+        })
+    }
+
+    fn insert_rows<'a>(
+        conn: &'a mut SqliteConnection,
+        schema: Option<&'a str>,
+        rows: Vec<crate::insert::Row>,
+    ) -> BoxFuture<'a, std::result::Result<Vec<crate::Job>, sqlx::Error>> {
+        Box::pin(async move {
+            no_job_schema(schema)?;
+            if rows.is_empty() {
+                return Ok(vec![]);
+            }
+            // All or none: a transaction, or a savepoint of the caller's.
+            let mut tx = conn.begin().await?;
+            let mut inserted = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if let crate::Inserted::New(job) = super::insert_row(&mut tx, row).await? {
+                    inserted.push(job);
+                }
+            }
+            tx.commit().await?;
+            Ok(inserted)
+        })
+    }
+
     fn insert_plan(conn: &mut SqliteConnection, plan: Plan) -> BoxFuture<'_, Result<Workflow>> {
         Box::pin(async move {
             no_schema(plan.schema.as_deref())?;

@@ -19,12 +19,11 @@
 //! behind. [`Saga`](crate::workflows::Saga)s, definition runs and secrets are Postgres-only:
 //! their types take Postgres connections.
 
-use crate::{Backend, ErrorKind, InsertOpts, Inserted, Job, JobState, PausedQueue, Worker};
+use crate::{Backend, ErrorKind, Inserted, Job, JobState, PausedQueue};
 use chrono::{DateTime, Utc};
-use futures::future::BoxFuture;
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
-use sqlx::{Acquire, Connection, Row, SqliteConnection, SqlitePool};
+use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use std::{collections::HashMap, fmt::Debug, str::FromStr, sync::Arc, time::Duration};
 use tokio::{sync::Notify, task::JoinHandle};
 use tracing::debug;
@@ -231,23 +230,6 @@ impl Backend for Sqlite {
 
     fn with_schema(self, _schema: String) -> Self {
         panic!("SQLite has no schemas: use a database file of its own")
-    }
-
-    fn insert_with<'c, J, A>(
-        job: J,
-        opts: InsertOpts,
-        conn: A,
-    ) -> BoxFuture<'c, Result<Inserted, sqlx::Error>>
-    where
-        J: Debug + Serialize + Worker + Send + Sync + 'static,
-        A: Acquire<'c, Database = sqlx::Sqlite> + Send + 'c,
-    {
-        let row = crate::insert::Row::new(&job, &opts);
-        Box::pin(async move {
-            let row = row?;
-            let mut conn = conn.acquire().await?;
-            insert_row(&mut conn, &row).await
-        })
     }
 
     async fn claim(&self, queue: &str, node: &str, limit: i32) -> Result<Vec<Job>, sqlx::Error> {

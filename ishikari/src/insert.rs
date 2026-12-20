@@ -22,11 +22,12 @@
 //! # }
 //! ```
 
-use crate::{engine::qualified, Job, JobState, Worker};
+use crate::database::sealed::Store;
+use crate::{engine::qualified, Job, JobDatabase, JobState, Worker};
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde::Serialize;
-use sqlx::{Acquire, Postgres as Pg};
+use sqlx::Acquire;
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::time::Duration;
@@ -255,8 +256,10 @@ impl Inserted {
 /// Insert a job with options. With [`Unique`] (from the options or the worker), an existing
 /// matching job is returned as [`Inserted::Duplicate`] and nothing is inserted.
 ///
-/// `conn` can be a pool, a connection or a transaction (`&mut *tx`), so the job can be
-/// inserted atomically with the caller's own writes.
+/// `conn` can be a pool, a connection or a transaction (`&mut *tx`), on Postgres or (with the
+/// `sqlite` feature) SQLite, so the job can be inserted atomically with the caller's own writes.
+/// The job goes into `opts`' schema, else the connection's search path: an engine's schema
+/// isn't applied here. SQLite has no schemas, and refuses one.
 pub fn insert_with<'c, J, A>(
     job: J,
     opts: InsertOpts,
@@ -264,20 +267,24 @@ pub fn insert_with<'c, J, A>(
 ) -> BoxFuture<'c, Result<Inserted, sqlx::Error>>
 where
     J: Debug + Serialize + Worker + Send + Sync + 'static,
-    A: Acquire<'c, Database = Pg> + Send + 'c,
+    A: Acquire<'c> + Send + 'c,
+    A::Database: JobDatabase,
 {
     // Boxed so a caller's future (a worker's `perform`, say) can be Send: an `async fn` generic
-    // over `Acquire` trips the compiler's higher-ranked Send check.
+    // over `Acquire` trips the compiler's higher-ranked Send check. The row is built first, so
+    // the future holds no job.
     let row = Row::new(&job, &opts);
     Box::pin(async move {
         let row = row?;
         let mut conn = conn.acquire().await?;
-        insert_row(&mut conn, opts.schema.as_deref(), &row, None).await
+        <A::Database as Store>::insert_row(&mut *conn, opts.schema.as_deref(), row).await
     })
 }
 
-/// Insert several jobs of one type in one statement, with the same options. Returns the jobs
-/// inserted; unique duplicates are skipped.
+/// Insert several jobs of one type with the same options, all or none. Returns the jobs
+/// inserted; unique duplicates are skipped. On Postgres it's one statement; on SQLite a
+/// transaction, or a savepoint in the caller's (open it with sqlx, `begin_with("BEGIN
+/// IMMEDIATE")`, not a raw `BEGIN` sqlx can't see).
 pub fn insert_all<'c, J, A>(
     jobs: impl IntoIterator<Item = J>,
     opts: InsertOpts,
@@ -285,29 +292,29 @@ pub fn insert_all<'c, J, A>(
 ) -> BoxFuture<'c, Result<Vec<Job>, sqlx::Error>>
 where
     J: Debug + Serialize + Worker + Send + Sync + 'static,
-    A: Acquire<'c, Database = Pg> + Send + 'c,
+    A: Acquire<'c> + Send + 'c,
+    A::Database: JobDatabase,
 {
     let rows = jobs
         .into_iter()
         .map(|job| Row::new(&job, &opts))
         .collect::<Result<Vec<_>, _>>();
-    Box::pin(insert_rows(rows, opts, conn))
+    Box::pin(async move {
+        let rows = rows?;
+        let mut conn = conn.acquire().await?;
+        <A::Database as Store>::insert_rows(&mut *conn, opts.schema.as_deref(), rows).await
+    })
 }
 
-async fn insert_rows<'c, A>(
-    rows: Result<Vec<Row>, sqlx::Error>,
-    opts: InsertOpts,
-    conn: A,
-) -> Result<Vec<Job>, sqlx::Error>
-where
-    A: Acquire<'c, Database = Pg> + Send + 'c,
-{
-    let rows = rows?;
+/// Postgres's [`insert_all`]: one statement.
+pub(crate) async fn insert_rows(
+    conn: &mut sqlx::PgConnection,
+    schema: Option<&str>,
+    rows: Vec<Row>,
+) -> Result<Vec<Job>, sqlx::Error> {
     if rows.is_empty() {
         return Ok(vec![]);
     }
-    let mut conn = conn.acquire().await?;
-    let schema = opts.schema.as_deref();
     let (jobs, state) = (
         qualified(schema, "ishikari_jobs"),
         qualified(schema, "ishikari_job_state"),
@@ -341,7 +348,7 @@ where
             .map(|r| r.unique_key.clone())
             .collect::<Vec<_>>(),
     )
-    .fetch_all(&mut *conn)
+    .fetch_all(conn)
     .await?;
     debug!(count = inserted.len(), of = rows.len(), "jobs inserted");
     Ok(inserted)

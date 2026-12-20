@@ -81,8 +81,12 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   - `retry_job` and `cancel_job`;
   - pruning;
   - releasing unique keys.
-- **`backend.rs`**: the `Backend` trait (generic over `type Db`, so inserts take the caller's
-  transaction): the statements the engine, queues, stager, rescuer and pruner run, plus the
+- **`database.rs`**: `JobDatabase`, sealed (`sqlx::Postgres`, `sqlx::Sqlite`): the database of
+  a caller's connection or transaction, which `insert*`, `Pipeline::run`, `Dag::run` and
+  `Workflow::progress` are generic over. Its crate-internal `Store` inserts job rows, a workflow's
+  `Plan`, and reads progress; Postgres's impl is in `workflows/store.rs`, SQLite's in
+  `sqlite/workflows.rs`.
+- **`backend.rs`**: the `Backend` trait (`type Db: JobDatabase`): the statements the engine, queues, stager, rescuer and pruner run, plus the
   Postgres-shaped services (`listen`, `start_resolver`, `run_crons`). Sealed. `Engine`, `Queue`
   and `Stager` are plain types: they hold an `Arc<dyn Storage>`, `Storage` being the crate-internal,
   object-safe form of `Backend` (`BoxFuture`s; every `Backend` is one), so a host has one `Engine`
@@ -122,10 +126,8 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
     when it has upstreams; saga compensations parked `pending` until their rollback releases
     them);
   - `Workflow::progress`;
-  - `store.rs`: `WorkflowDatabase`, sealed, which `Pipeline::run`, `Dag::run` and
-    `Workflow::progress` take a connection of (Postgres, and SQLite with the feature); its
-    `Store` inserts a `Plan` (the steps' rows and upstreams) and reads progress. `Saga` is
-    Postgres's alone.
+  - `store.rs`: the `Plan` a workflow is inserted from (the steps' rows and upstreams), and
+    Postgres's `JobDatabase` statements. `Saga` is Postgres's alone.
 - **`dependencies/`**: dependency rows and the `DependencyResolver`, a safety-net sweep for
   workflows, sagas and definition runs a job left behind (one rescued and discarded).
 - **`execution/`**: workflow definitions run by the admin (YAML/JSON node graphs): `NodeTypes`

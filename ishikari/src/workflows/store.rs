@@ -1,25 +1,14 @@
-//! The databases workflows are kept in, and the statements each runs for
-//! [`Pipeline`](super::Pipeline), [`Dag`](super::Dag) and [`Workflow::progress`].
-//!
-//! A workflow is inserted on the caller's connection or transaction, so these are chosen by the
-//! connection's database rather than by a [`Backend`](crate::Backend).
+//! The workflow to insert ([`Plan`]), and Postgres's statements of
+//! [`JobDatabase`](crate::JobDatabase) (SQLite's are in `sqlite/workflows.rs`).
 
 use super::error::Result;
 use super::step::{insert_step_row, StepStart};
 use super::workflow::{StepProgress, Workflow, WorkflowProgress};
+use crate::database::sealed::Store;
 use crate::insert::Row;
+use crate::{Inserted, Job};
 use futures::future::BoxFuture;
 use sqlx::Connection;
-
-/// A database workflows can be kept in: Postgres, and SQLite with the `sqlite` feature.
-///
-/// Implemented for `sqlx::Postgres` and `sqlx::Sqlite` only; its methods are ishikari's own.
-/// [`Saga`](super::Saga)s, [`Workflow::create`], [`Workflow::get`],
-/// [`Dependencies`](crate::Dependencies) and the
-/// [`DependencyResolver`](crate::dependencies::DependencyResolver) are Postgres's alone.
-pub trait WorkflowDatabase: sqlx::Database + sealed::Store {}
-
-impl<D: sqlx::Database + sealed::Store> WorkflowDatabase for D {}
 
 /// A workflow to insert: its steps, each a job row with the positions of the steps it waits
 /// for.
@@ -47,27 +36,23 @@ impl PlannedStep {
     }
 }
 
-pub(crate) mod sealed {
-    use super::*;
-
-    /// The statements of a [`WorkflowDatabase`](super::WorkflowDatabase).
-    pub trait Store: sqlx::Database {
-        /// Insert the workflow and its steps, all or none (in a transaction, or a savepoint of
-        /// the caller's).
-        #[doc(hidden)]
-        fn insert_plan(conn: &mut Self::Connection, plan: Plan) -> BoxFuture<'_, Result<Workflow>>;
-
-        /// The workflow `id` with each of its steps, in the order they were inserted.
-        #[doc(hidden)]
-        fn read_progress<'a>(
-            conn: &'a mut Self::Connection,
-            id: i64,
-            schema: Option<&'a str>,
-        ) -> BoxFuture<'a, Result<Option<WorkflowProgress>>>;
+impl Store for sqlx::Postgres {
+    fn insert_row<'a>(
+        conn: &'a mut sqlx::PgConnection,
+        schema: Option<&'a str>,
+        row: Row,
+    ) -> BoxFuture<'a, std::result::Result<Inserted, sqlx::Error>> {
+        Box::pin(async move { crate::insert::insert_row(conn, schema, &row, None).await })
     }
-}
 
-impl sealed::Store for sqlx::Postgres {
+    fn insert_rows<'a>(
+        conn: &'a mut sqlx::PgConnection,
+        schema: Option<&'a str>,
+        rows: Vec<Row>,
+    ) -> BoxFuture<'a, std::result::Result<Vec<Job>, sqlx::Error>> {
+        Box::pin(crate::insert::insert_rows(conn, schema, rows))
+    }
+
     fn insert_plan(conn: &mut sqlx::PgConnection, plan: Plan) -> BoxFuture<'_, Result<Workflow>> {
         Box::pin(async move {
             let schema = plan.schema.as_deref();
