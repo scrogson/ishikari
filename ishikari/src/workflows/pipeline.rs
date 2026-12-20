@@ -20,7 +20,6 @@
 use super::error::{Error, Result};
 use super::step::{ErasedStep, StepStart};
 use super::workflow::Workflow;
-use crate::dependencies::Dependencies;
 use crate::Worker;
 use serde::Serialize;
 use std::fmt::Debug;
@@ -118,13 +117,24 @@ impl Pipeline {
     where
         A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
     {
-        // Boxed so it can be awaited inside a worker's `perform` (a Send future).
-        Box::pin(self.insert(conn))
+        self.run_on::<crate::Postgres, A>(conn)
     }
 
-    async fn insert<'c, A>(self, conn: A) -> Result<Workflow>
+    /// Insert the pipeline on a connection of backend `B` (`run` is this on Postgres). Needs the
+    /// backend to keep workflows.
+    pub fn run_on<'c, B, A>(self, conn: A) -> futures::future::BoxFuture<'c, Result<Workflow>>
     where
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
+        B: crate::Backend,
+        A: sqlx::Acquire<'c, Database = B::Db> + Send + 'c,
+    {
+        // Boxed so it can be awaited inside a worker's `perform` (a Send future).
+        Box::pin(self.insert::<B, A>(conn))
+    }
+
+    async fn insert<'c, B, A>(self, conn: A) -> Result<Workflow>
+    where
+        B: crate::Backend,
+        A: sqlx::Acquire<'c, Database = B::Db> + Send + 'c,
     {
         if self.steps.is_empty() {
             return Err(Error::InvalidWorkflowState {
@@ -139,7 +149,7 @@ impl Pipeline {
         let mut conn = conn.acquire().await?;
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
 
-        let workflow = Workflow::create(&mut *tx, &self.name, self.metadata, schema).await?;
+        let workflow = B::create_workflow(&mut tx, &self.name, self.metadata, schema).await?;
 
         info!(
             workflow_id = workflow.id,
@@ -157,10 +167,8 @@ impl Pipeline {
                 StepStart::Ready
             };
             let name = (i + 1).to_string();
-            let job = step
-                .job
-                .insert_step(&mut tx, schema, workflow.id, &name, start)
-                .await?;
+            let row = step.job.row(&name)?;
+            let job = B::insert_step(&mut tx, schema, &row, start.state(), workflow.id).await?;
             info!(
                 workflow_id = workflow.id,
                 job_id = job.id,
@@ -168,7 +176,7 @@ impl Pipeline {
                 "inserted pipeline step"
             );
             if let Some(prev_id) = prev_job_id {
-                Dependencies::add(&mut *tx, job.id, prev_id, schema).await?;
+                B::add_dependency(&mut tx, schema, job.id, prev_id).await?;
             }
             prev_job_id = Some(job.id);
         }

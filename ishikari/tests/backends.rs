@@ -6,6 +6,7 @@ mod common;
 
 use common::{eventually, TestDb};
 use ishikari::prelude::*;
+use ishikari::workflows::Pipeline;
 use ishikari::{Backend, Cron, Engine, InsertOpts, JobState, Postgres, Queue, Unique};
 use std::time::Duration;
 
@@ -17,6 +18,11 @@ trait Harness: Sized {
     async fn start() -> Option<Self>;
     fn backend(&self) -> Self::B;
     async fn finish(self);
+
+    /// A workflow's state, as text, or `None` once it's gone.
+    async fn workflow_state(&self, id: i64) -> Option<String>;
+    /// The ids and states of a workflow's jobs, in the order they were inserted.
+    async fn workflow_jobs(&self, id: i64) -> Vec<(i64, String)>;
 }
 
 struct PostgresHarness(TestDb);
@@ -34,6 +40,24 @@ impl Harness for PostgresHarness {
 
     async fn finish(self) {
         self.0.finish().await
+    }
+
+    async fn workflow_state(&self, id: i64) -> Option<String> {
+        sqlx::query_scalar("SELECT state FROM ishikari_workflows WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.0.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn workflow_jobs(&self, id: i64) -> Vec<(i64, String)> {
+        sqlx::query_as(
+            "SELECT id, state::text FROM ishikari_jobs WHERE workflow_id = $1 ORDER BY id",
+        )
+        .bind(id)
+        .fetch_all(&self.0.pool)
+        .await
+        .unwrap()
     }
 }
 
@@ -64,6 +88,22 @@ impl Harness for SqliteHarness {
         ishikari::Sqlite::new(sqlx::sqlite::SqlitePoolOptions::new().connect_lazy_with(options))
     }
 
+    async fn workflow_state(&self, id: i64) -> Option<String> {
+        sqlx::query_scalar("SELECT state FROM ishikari_workflows WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(self.backend().pool())
+            .await
+            .unwrap()
+    }
+
+    async fn workflow_jobs(&self, id: i64) -> Vec<(i64, String)> {
+        sqlx::query_as("SELECT id, state FROM ishikari_jobs WHERE workflow_id = ?1 ORDER BY id")
+            .bind(id)
+            .fetch_all(self.backend().pool())
+            .await
+            .unwrap()
+    }
+
     async fn finish(self) {
         for suffix in ["", "-wal", "-shm"] {
             let mut path = self.0.clone().into_os_string();
@@ -74,6 +114,7 @@ impl Harness for SqliteHarness {
 }
 
 #[ishikari::job]
+#[derive(Clone)]
 struct Report;
 
 #[ishikari::worker]
@@ -86,6 +127,7 @@ impl Worker for Report {
 }
 
 #[ishikari::job]
+#[derive(Clone)]
 struct Fails;
 
 #[ishikari::worker(max_attempts = 2)]
@@ -402,6 +444,173 @@ async fn finished_jobs_are_pruned_after_a_while<H: Harness>() {
     h.finish().await;
 }
 
+async fn wait_for_workflow<H: Harness>(h: &H, id: i64, want: &str) {
+    eventually(
+        &format!("workflow {id} is {want}"),
+        Duration::from_secs(10),
+        || async { h.workflow_state(id).await.as_deref() == Some(want) },
+    )
+    .await;
+}
+
+async fn a_pipeline_runs_its_steps_in_order<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let engine = engine(h.backend());
+    // Inserted before the engine could claim: the later steps wait for the first.
+    engine.pause_queue("default").await.unwrap();
+    let workflow = Pipeline::new("report")
+        .step(Report)
+        .step(Report)
+        .step(Report)
+        .run_on::<H::B, _>(backend.pool())
+        .await
+        .unwrap();
+    let states: Vec<_> = h
+        .workflow_jobs(workflow.id)
+        .await
+        .into_iter()
+        .map(|j| j.1)
+        .collect();
+    assert_eq!(states, ["available", "pending", "pending"]);
+
+    engine.resume_queue("default").await.unwrap();
+    wait_for_workflow(&h, workflow.id, "completed").await;
+    let jobs = h.workflow_jobs(workflow.id).await;
+    assert!(jobs.iter().all(|j| j.1 == "completed"), "{jobs:?}");
+    let mut done = Vec::new();
+    for (id, _) in &jobs {
+        done.push(
+            engine
+                .job(*id)
+                .await
+                .unwrap()
+                .unwrap()
+                .completed_at
+                .unwrap(),
+        );
+    }
+    assert!(done.windows(2).all(|w| w[0] <= w[1]), "{done:?}");
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_failed_step_cancels_what_waits_for_it_and_fails_the_workflow<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let engine = engine(h.backend());
+    let workflow = Pipeline::new("doomed")
+        .step(Fails)
+        .step(Report)
+        .step(Report)
+        .run_on::<H::B, _>(backend.pool())
+        .await
+        .unwrap();
+    wait_for_workflow(&h, workflow.id, "failed").await;
+    let states: Vec<_> = h
+        .workflow_jobs(workflow.id)
+        .await
+        .into_iter()
+        .map(|j| j.1)
+        .collect();
+    assert_eq!(states, ["discarded", "cancelled", "cancelled"]);
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn retrying_a_failed_step_makes_what_it_cancelled_wait_again<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let engine = engine(h.backend());
+    let workflow = Pipeline::new("retried")
+        .step(Fails)
+        .step(Report)
+        .run_on::<H::B, _>(backend.pool())
+        .await
+        .unwrap();
+    wait_for_workflow(&h, workflow.id, "failed").await;
+    // Held, so the retried step is seen before it runs and fails again.
+    engine.pause_queue("default").await.unwrap();
+    let first = h.workflow_jobs(workflow.id).await[0].0;
+    assert!(engine.retry_job(first).await.unwrap());
+    let states: Vec<_> = h
+        .workflow_jobs(workflow.id)
+        .await
+        .into_iter()
+        .map(|j| j.1)
+        .collect();
+    assert_eq!(states, ["available", "pending"]);
+    assert_eq!(
+        h.workflow_state(workflow.id).await.as_deref(),
+        Some("running")
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_cancelled_step_cancels_what_waits_for_it<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let engine = engine(h.backend());
+    engine.pause_queue("default").await.unwrap();
+    let workflow = Pipeline::new("cut")
+        .step(Report)
+        .step(Report)
+        .run_on::<H::B, _>(backend.pool())
+        .await
+        .unwrap();
+    let first = h.workflow_jobs(workflow.id).await[0].0;
+    assert!(engine.cancel_job(first, None).await.unwrap());
+    let states: Vec<_> = h
+        .workflow_jobs(workflow.id)
+        .await
+        .into_iter()
+        .map(|j| j.1)
+        .collect();
+    assert_eq!(states, ["cancelled", "cancelled"]);
+    assert_eq!(
+        h.workflow_state(workflow.id).await.as_deref(),
+        Some("failed")
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_finished_workflow_is_pruned_with_its_jobs<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let engine = engine(h.backend());
+    let finished = Pipeline::new("done")
+        .step(Report)
+        .step(Report)
+        .run_on::<H::B, _>(backend.pool())
+        .await
+        .unwrap();
+    wait_for_workflow(&h, finished.id, "completed").await;
+    engine.pause_queue("default").await.unwrap();
+    let running = Pipeline::new("going")
+        .step(Report)
+        .step(Report)
+        .run_on::<H::B, _>(backend.pool())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    assert_eq!(
+        backend.prune(Duration::from_millis(10), 100).await.unwrap(),
+        2
+    );
+    assert_eq!(h.workflow_state(finished.id).await, None);
+    assert!(h.workflow_jobs(finished.id).await.is_empty());
+    assert_eq!(
+        h.workflow_state(running.id).await.as_deref(),
+        Some("running")
+    );
+    assert_eq!(h.workflow_jobs(running.id).await.len(), 2);
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
 macro_rules! scenarios {
     ($($name:ident),* $(,)?) => {
         mod postgres {
@@ -429,4 +638,9 @@ scenarios!(
     a_job_whose_node_stopped_is_rescued,
     finished_jobs_are_pruned_after_a_while,
     two_engines_insert_each_cron_slot_once,
+    a_pipeline_runs_its_steps_in_order,
+    a_failed_step_cancels_what_waits_for_it_and_fails_the_workflow,
+    retrying_a_failed_step_makes_what_it_cancelled_wait_again,
+    a_cancelled_step_cancels_what_waits_for_it,
+    a_finished_workflow_is_pruned_with_its_jobs,
 );

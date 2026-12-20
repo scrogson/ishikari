@@ -1006,6 +1006,47 @@ impl crate::Backend for Postgres {
         crate::insert_with(job, opts, conn)
     }
 
+    fn create_workflow<'a>(
+        conn: &'a mut sqlx::PgConnection,
+        name: &'a str,
+        metadata: serde_json::Value,
+        schema: Option<&'a str>,
+    ) -> futures::future::BoxFuture<'a, crate::workflows::Result<crate::workflows::Workflow>> {
+        Box::pin(crate::workflows::Workflow::create(
+            conn, name, metadata, schema,
+        ))
+    }
+
+    fn insert_step<'a>(
+        conn: &'a mut sqlx::PgConnection,
+        schema: Option<&'a str>,
+        row: &'a crate::insert::Row,
+        state: crate::JobState,
+        workflow_id: i64,
+    ) -> futures::future::BoxFuture<'a, Result<Job, sqlx::Error>> {
+        Box::pin(async move {
+            crate::insert::insert_row(conn, schema, row, Some((state, Some(workflow_id))))
+                .await
+                .map(crate::Inserted::into_job)
+        })
+    }
+
+    fn add_dependency<'a>(
+        conn: &'a mut sqlx::PgConnection,
+        schema: Option<&'a str>,
+        job_id: i64,
+        depends_on_job_id: i64,
+    ) -> futures::future::BoxFuture<'a, Result<(), sqlx::Error>> {
+        Box::pin(async move {
+            crate::dependencies::Dependencies::add(conn, job_id, depends_on_job_id, schema)
+                .await
+                .map_err(|e| match e {
+                    crate::workflows::Error::Database(e) => e,
+                    other => sqlx::Error::Protocol(other.to_string()),
+                })
+        })
+    }
+
     async fn claim(&self, queue: &str, node: &str, limit: i32) -> Result<Vec<Job>, sqlx::Error> {
         Postgres::claim(self, queue, node, limit).await
     }

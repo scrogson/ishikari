@@ -5,8 +5,10 @@
 //! database rather than a trait object: a job inserted in the caller's transaction takes that
 //! transaction, whose type is the database's.
 
-use crate::{Cron, ErrorKind, InsertOpts, Inserted, Job, PausedQueue, Worker};
+use crate::insert::Row;
+use crate::{Cron, ErrorKind, InsertOpts, Inserted, Job, JobState, PausedQueue, Worker};
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use serde::Serialize;
 use std::{collections::HashMap, fmt::Debug, future::Future, sync::Arc, time::Duration};
 use tokio::{sync::Notify, task::JoinHandle};
@@ -37,10 +39,41 @@ pub trait Backend: Debug + Send + Sync + 'static {
         job: J,
         opts: InsertOpts,
         conn: A,
-    ) -> futures::future::BoxFuture<'c, Result<Inserted, sqlx::Error>>
+    ) -> BoxFuture<'c, Result<Inserted, sqlx::Error>>
     where
         J: Debug + Serialize + Worker + Send + Sync + 'static,
         A: sqlx::Acquire<'c, Database = Self::Db> + Send + 'c,
+        Self: Sized;
+
+    /// Create a running workflow on `conn`.
+    fn create_workflow<'a>(
+        conn: &'a mut <Self::Db as sqlx::Database>::Connection,
+        name: &'a str,
+        metadata: serde_json::Value,
+        schema: Option<&'a str>,
+    ) -> BoxFuture<'a, crate::workflows::Result<crate::workflows::Workflow>>
+    where
+        Self: Sized;
+
+    /// Insert a workflow step's job on `conn`, in `state`, belonging to `workflow_id`.
+    fn insert_step<'a>(
+        conn: &'a mut <Self::Db as sqlx::Database>::Connection,
+        schema: Option<&'a str>,
+        row: &'a Row,
+        state: JobState,
+        workflow_id: i64,
+    ) -> BoxFuture<'a, Result<Job, sqlx::Error>>
+    where
+        Self: Sized;
+
+    /// Make `job_id` wait for `depends_on_job_id` to complete.
+    fn add_dependency<'a>(
+        conn: &'a mut <Self::Db as sqlx::Database>::Connection,
+        schema: Option<&'a str>,
+        job_id: i64,
+        depends_on_job_id: i64,
+    ) -> BoxFuture<'a, Result<(), sqlx::Error>>
+    where
         Self: Sized;
 
     /// Claim up to `limit` available jobs of `queue` for `node`.

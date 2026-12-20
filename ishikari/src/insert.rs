@@ -354,8 +354,10 @@ where
     Ok(inserted)
 }
 
-/// One job's column values.
-pub(crate) struct Row {
+/// One job's column values. Not nameable outside the crate: only a [`Backend`](crate::Backend)
+/// takes one, from its workflows.
+#[doc(hidden)]
+pub struct Row {
     pub(crate) queue: String,
     pub(crate) worker: Cow<'static, str>,
     pub(crate) args: serde_json::Value,

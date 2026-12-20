@@ -206,6 +206,114 @@ impl Sqlite {
     }
 }
 
+impl Sqlite {
+    /// After `id` completed: mark what depended on it satisfied, make available the dependents
+    /// with nothing left to wait for, and complete the workflow when every job in it has.
+    async fn after_completed(
+        tx: &mut SqliteConnection,
+        id: i64,
+        workflow_id: Option<i64>,
+    ) -> Result<(), sqlx::Error> {
+        let now = now_us();
+        let dependents: Vec<i64> = sqlx::query_scalar(
+            "UPDATE ishikari_job_dependencies SET state = 'satisfied' \
+             WHERE depends_on_job_id = ?1 AND state = 'pending' RETURNING job_id",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !dependents.is_empty() {
+            let released = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE ishikari_jobs SET state = 'available', scheduled_at = ?2, {release} \
+                 WHERE id IN (SELECT value FROM json_each(?1)) \
+                   AND state IN ('pending', 'scheduled') \
+                   AND NOT EXISTS (SELECT 1 FROM ishikari_job_dependencies d \
+                                   WHERE d.job_id = ishikari_jobs.id AND d.state <> 'satisfied')",
+                release = release("'available'"),
+            )))
+            .bind(json_text(&dependents)?)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            if released.rows_affected() > 0 {
+                tracing::debug!(
+                    id,
+                    released = released.rows_affected(),
+                    "released dependents"
+                );
+            }
+        }
+        if let Some(workflow_id) = workflow_id {
+            sqlx::query(
+                "UPDATE ishikari_workflows SET state = 'completed', completed_at = ?2 \
+                 WHERE id = ?1 AND state = 'running' \
+                   AND NOT EXISTS (SELECT 1 FROM ishikari_jobs \
+                                   WHERE workflow_id = ?1 AND state <> 'completed')",
+            )
+            .bind(workflow_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// After `id` was discarded or cancelled: everything that depends on it, directly or not,
+    /// can never run, so its dependencies are marked failed and those jobs cancelled, and its
+    /// workflow is marked failed.
+    async fn after_failed(
+        tx: &mut SqliteConnection,
+        id: i64,
+        workflow_id: Option<i64>,
+    ) -> Result<(), sqlx::Error> {
+        let now = now_us();
+        let downstream: Vec<i64> = sqlx::query_scalar(
+            "WITH RECURSIVE down(id) AS ( \
+                 SELECT job_id FROM ishikari_job_dependencies WHERE depends_on_job_id = ?1 \
+                 UNION \
+                 SELECT d.job_id FROM ishikari_job_dependencies d \
+                 JOIN down ON d.depends_on_job_id = down.id) \
+             SELECT id FROM down ORDER BY id",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !downstream.is_empty() {
+            let mut failed = downstream.clone();
+            failed.push(id);
+            sqlx::query(
+                "UPDATE ishikari_job_dependencies SET state = 'failed' \
+                 WHERE depends_on_job_id IN (SELECT value FROM json_each(?1)) \
+                   AND state = 'pending'",
+            )
+            .bind(json_text(&failed)?)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE ishikari_jobs SET state = 'cancelled', cancelled_at = ?2, {release} \
+                 WHERE id IN (SELECT value FROM json_each(?1)) \
+                   AND state IN ('pending', 'scheduled')",
+                release = release("'cancelled'"),
+            )))
+            .bind(json_text(&downstream)?)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(workflow_id) = workflow_id {
+            sqlx::query(
+                "UPDATE ishikari_workflows SET state = 'failed', completed_at = ?2 \
+                 WHERE id = ?1 AND state = 'running'",
+            )
+            .bind(workflow_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 impl Backend for Sqlite {
     type Db = sqlx::Sqlite;
 
@@ -234,7 +342,70 @@ impl Backend for Sqlite {
         Box::pin(async move {
             let row = row?;
             let mut conn = conn.acquire().await?;
-            insert_row(&mut conn, &row).await
+            insert_row(&mut conn, &row, None).await
+        })
+    }
+
+    fn create_workflow<'a>(
+        conn: &'a mut SqliteConnection,
+        name: &'a str,
+        metadata: serde_json::Value,
+        schema: Option<&'a str>,
+    ) -> BoxFuture<'a, crate::workflows::Result<crate::workflows::Workflow>> {
+        debug_assert!(schema.is_none(), "SQLite has no schemas");
+        Box::pin(async move {
+            let row = sqlx::query(
+                "INSERT INTO ishikari_workflows (name, state, metadata, inserted_at) \
+                 VALUES (?1, 'running', ?2, ?3) \
+                 RETURNING id, name, state, metadata, inserted_at, completed_at",
+            )
+            .bind(name)
+            .bind(json_text(&metadata)?)
+            .bind(now_us())
+            .fetch_one(&mut *conn)
+            .await?;
+            let state: String = row.try_get("state")?;
+            Ok(crate::workflows::Workflow {
+                id: row.try_get("id")?,
+                name: row.try_get("name")?,
+                state: crate::workflows::WorkflowState::parse(&state).unwrap_or_default(),
+                metadata: decode(&row.try_get::<String, _>("metadata")?)?,
+                inserted_at: from_us(row.try_get("inserted_at")?),
+                completed_at: row.try_get::<Option<i64>, _>("completed_at")?.map(from_us),
+            })
+        })
+    }
+
+    fn insert_step<'a>(
+        conn: &'a mut SqliteConnection,
+        _schema: Option<&'a str>,
+        row: &'a crate::insert::Row,
+        state: JobState,
+        workflow_id: i64,
+    ) -> BoxFuture<'a, Result<Job, sqlx::Error>> {
+        Box::pin(async move {
+            insert_row(conn, row, Some((state, Some(workflow_id))))
+                .await
+                .map(Inserted::into_job)
+        })
+    }
+
+    fn add_dependency<'a>(
+        conn: &'a mut SqliteConnection,
+        _schema: Option<&'a str>,
+        job_id: i64,
+        depends_on_job_id: i64,
+    ) -> BoxFuture<'a, Result<(), sqlx::Error>> {
+        Box::pin(async move {
+            sqlx::query(
+                "INSERT INTO ishikari_job_dependencies (job_id, depends_on_job_id, state) \
+                 VALUES (?1, ?2, 'pending')",
+            )
+            .bind(job_id)
+            .bind(depends_on_job_id)
+            .execute(&mut *conn)
+            .await?;
+            Ok(())
         })
     }
 
@@ -292,18 +463,24 @@ impl Backend for Sqlite {
         job: &Job,
         output: Option<&serde_json::Value>,
     ) -> Result<bool, sqlx::Error> {
-        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.write_tx().await?;
+        let done: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_jobs SET state = 'completed', completed_at = ?3, output = ?4, {release} \
-             WHERE id = ?1 AND state = 'executing' AND claims = ?2",
+             WHERE id = ?1 AND state = 'executing' AND claims = ?2 RETURNING workflow_id",
             release = release("'completed'"),
         )))
         .bind(job.id)
         .bind(job.claims)
         .bind(now_us())
         .bind(output.map(json_text).transpose()?)
-        .execute(&*self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let Some(workflow_id) = done else {
+            return Ok(false);
+        };
+        Self::after_completed(&mut tx, job.id, workflow_id).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn error(
@@ -314,7 +491,8 @@ impl Backend for Sqlite {
         retry_at: DateTime<Utc>,
     ) -> Result<bool, sqlx::Error> {
         let last = "attempt >= max_attempts";
-        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.write_tx().await?;
+        let done: Option<(String, Option<i64>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE ishikari_jobs
             SET state = CASE WHEN {last} THEN 'discarded' ELSE 'retryable' END,
@@ -323,6 +501,7 @@ impl Backend for Sqlite {
                 errors = json_insert(errors, '$[#]', json(?3)),
                 scheduled_at = CASE WHEN {last} THEN scheduled_at ELSE ?4 END
             WHERE id = ?1 AND state = 'executing' AND claims = ?2
+            RETURNING state, workflow_id
             "#,
             release = release(&format!(
                 "CASE WHEN {last} THEN 'discarded' ELSE 'retryable' END"
@@ -333,29 +512,42 @@ impl Backend for Sqlite {
         .bind(error_text(job.attempt, kind, error)?)
         .bind(us(retry_at))
         .bind(now_us())
-        .execute(&*self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let Some((state, workflow_id)) = done else {
+            return Ok(false);
+        };
+        if state == "discarded" {
+            Self::after_failed(&mut tx, job.id, workflow_id).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn cancel(&self, job: &Job, reason: Option<&str>) -> Result<bool, sqlx::Error> {
         let reason = reason
             .map(|r| error_text(job.attempt, ErrorKind::Cancelled, r))
             .transpose()?;
-        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.write_tx().await?;
+        let done: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_jobs SET state = 'cancelled', cancelled_at = ?4, {release}, \
                  errors = CASE WHEN ?3 IS NULL THEN errors \
                           ELSE json_insert(errors, '$[#]', json(?3)) END \
-             WHERE id = ?1 AND state = 'executing' AND claims = ?2",
+             WHERE id = ?1 AND state = 'executing' AND claims = ?2 RETURNING workflow_id",
             release = release("'cancelled'"),
         )))
         .bind(job.id)
         .bind(job.claims)
         .bind(reason)
         .bind(now_us())
-        .execute(&*self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let Some(workflow_id) = done else {
+            return Ok(false);
+        };
+        Self::after_failed(&mut tx, job.id, workflow_id).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn snooze(&self, job: &Job, seconds: u64) -> Result<bool, sqlx::Error> {
@@ -377,19 +569,44 @@ impl Backend for Sqlite {
 
     async fn prune(&self, older_than: Duration, limit: i64) -> Result<usize, sqlx::Error> {
         let cutoff = now_us() - older_than.as_micros().min(i64::MAX as u128) as i64;
-        let done = sqlx::query(
+        let mut tx = self.write_tx().await?;
+        // A workflow's jobs go once the workflow is over, so it's never left with part of them.
+        let deleted: Vec<i64> = sqlx::query_scalar(
             "DELETE FROM ishikari_jobs WHERE id IN ( \
-                 SELECT id FROM ishikari_jobs \
-                 WHERE state IN ('completed', 'cancelled', 'discarded') \
-                   AND coalesce(completed_at, cancelled_at, discarded_at, inserted_at) < ?1 \
-                   AND workflow_id IS NULL \
-                 ORDER BY id LIMIT ?2)",
+                 SELECT j.id FROM ishikari_jobs j \
+                 WHERE j.state IN ('completed', 'cancelled', 'discarded') \
+                   AND coalesce(j.completed_at, j.cancelled_at, j.discarded_at, j.inserted_at) < ?1 \
+                   AND (j.workflow_id IS NULL OR EXISTS ( \
+                         SELECT 1 FROM ishikari_workflows w \
+                         WHERE w.id = j.workflow_id \
+                           AND w.state IN ('completed', 'failed', 'cancelled', 'compensated'))) \
+                 ORDER BY j.id LIMIT ?2) \
+             RETURNING id",
         )
         .bind(cutoff)
         .bind(limit)
-        .execute(&*self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        Ok(done.rows_affected() as usize)
+        if !deleted.is_empty() {
+            sqlx::query(
+                "DELETE FROM ishikari_job_dependencies \
+                 WHERE job_id IN (SELECT value FROM json_each(?1)) \
+                    OR depends_on_job_id IN (SELECT value FROM json_each(?1))",
+            )
+            .bind(json_text(&deleted)?)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "DELETE FROM ishikari_workflows \
+                 WHERE state IN ('completed', 'failed', 'cancelled', 'compensated') \
+                   AND NOT EXISTS (SELECT 1 FROM ishikari_jobs j \
+                                   WHERE j.workflow_id = ishikari_workflows.id)",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(deleted.len())
     }
 
     async fn stage(&self, limit: i32) -> Result<usize, sqlx::Error> {
@@ -397,6 +614,9 @@ impl Backend for Sqlite {
             "UPDATE ishikari_jobs SET state = 'available', {release} \
              WHERE id IN (SELECT id FROM ishikari_jobs \
                           WHERE state IN ('scheduled', 'retryable') AND scheduled_at <= ?1 \
+                            AND NOT EXISTS (SELECT 1 FROM ishikari_job_dependencies d \
+                                            WHERE d.job_id = ishikari_jobs.id \
+                                              AND d.state <> 'satisfied') \
                           ORDER BY scheduled_at, id LIMIT ?2)",
             release = release("'available'"),
         )))
@@ -408,19 +628,70 @@ impl Backend for Sqlite {
     }
 
     async fn retry_job(&self, id: i64) -> Result<bool, sqlx::Error> {
-        let done = sqlx::query(
-            "UPDATE ishikari_jobs SET state = 'available', \
+        let now = now_us();
+        let mut tx = self.write_tx().await?;
+        let found: Option<Option<i64>> = sqlx::query_scalar(
+            "UPDATE ishikari_jobs SET \
+                 state = CASE WHEN EXISTS (SELECT 1 FROM ishikari_job_dependencies d \
+                                           WHERE d.job_id = ishikari_jobs.id \
+                                             AND d.state <> 'satisfied') \
+                              THEN 'pending' ELSE 'available' END, \
                  attempt = CASE state WHEN 'executing' THEN attempt - 1 \
                                       WHEN 'scheduled' THEN attempt ELSE 0 END, \
                  scheduled_at = ?2, discarded_at = NULL, cancelled_at = NULL \
              WHERE id = ?1 \
-               AND state IN ('discarded', 'cancelled', 'retryable', 'executing', 'scheduled')",
+               AND state IN ('discarded', 'cancelled', 'retryable', 'executing', 'scheduled') \
+             RETURNING workflow_id",
         )
         .bind(id)
-        .bind(now_us())
-        .execute(&*self.pool)
+        .bind(now)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let Some(workflow_id) = found else {
+            return Ok(false);
+        };
+        // What its failure cancelled waits again.
+        let downstream: Vec<i64> = sqlx::query_scalar(
+            "WITH RECURSIVE down(id) AS ( \
+                 SELECT job_id FROM ishikari_job_dependencies WHERE depends_on_job_id = ?1 \
+                 UNION \
+                 SELECT d.job_id FROM ishikari_job_dependencies d \
+                 JOIN down ON d.depends_on_job_id = down.id) \
+             SELECT id FROM down",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !downstream.is_empty() {
+            let mut upstreams = downstream.clone();
+            upstreams.push(id);
+            sqlx::query(
+                "UPDATE ishikari_job_dependencies SET state = 'pending' \
+                 WHERE depends_on_job_id IN (SELECT value FROM json_each(?1)) \
+                   AND state = 'failed'",
+            )
+            .bind(json_text(&upstreams)?)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE ishikari_jobs SET state = 'pending', cancelled_at = NULL \
+                 WHERE id IN (SELECT value FROM json_each(?1)) AND state = 'cancelled'",
+            )
+            .bind(json_text(&downstream)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(workflow_id) = workflow_id {
+            sqlx::query(
+                "UPDATE ishikari_workflows SET state = 'running', completed_at = NULL \
+                 WHERE id = ?1 AND state IN ('failed', 'cancelled')",
+            )
+            .bind(workflow_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn job(&self, id: i64) -> Result<Option<Job>, sqlx::Error> {
@@ -446,22 +717,29 @@ impl Backend for Sqlite {
     async fn cancel_job(&self, id: i64, reason: Option<&str>) -> Result<bool, sqlx::Error> {
         let at = json_text(&Utc::now())?;
         let reason = reason.map(|r| r.replace('\0', ""));
-        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.write_tx().await?;
+        let done: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_jobs SET state = 'cancelled', cancelled_at = ?2, {release}, \
                  errors = CASE WHEN ?3 IS NULL THEN errors ELSE json_insert(errors, '$[#]', \
                      json_object('attempt', attempt, 'at', json(?4), 'kind', 'cancelled', \
                                  'error', ?3)) END \
              WHERE id = ?1 \
-               AND state IN ('pending', 'available', 'scheduled', 'retryable', 'executing')",
+               AND state IN ('pending', 'available', 'scheduled', 'retryable', 'executing') \
+             RETURNING workflow_id",
             release = release("'cancelled'"),
         )))
         .bind(id)
         .bind(now_us())
         .bind(reason)
         .bind(at)
-        .execute(&*self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let Some(workflow_id) = done else {
+            return Ok(false);
+        };
+        Self::after_failed(&mut tx, id, workflow_id).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn pause_queue(&self, queue: &str) -> Result<bool, sqlx::Error> {
@@ -660,17 +938,22 @@ impl Backend for Sqlite {
 async fn insert_row(
     conn: &mut sqlx::SqliteConnection,
     row: &crate::insert::Row,
+    forced: Option<(JobState, Option<i64>)>,
 ) -> Result<Inserted, sqlx::Error> {
     let now = Utc::now();
     let scheduled = row.scheduled_at.map(us);
-    let state = match scheduled {
+    let (forced, workflow_id) = match forced {
+        Some((state, workflow_id)) => (Some(state), workflow_id),
+        None => (None, None),
+    };
+    let state = forced.unwrap_or(match scheduled {
         Some(at) if at > us(now) => JobState::Scheduled,
         _ => JobState::Available,
-    };
+    });
     let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO ishikari_jobs (queue, worker, args, max_attempts, priority, tags, meta, \
-             state, inserted_at, scheduled_at, unique_key, unique_states) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, coalesce(?10, ?9), ?11, ?12) \
+             state, inserted_at, scheduled_at, unique_key, unique_states, workflow_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, coalesce(?10, ?9), ?11, ?12, ?13) \
          ON CONFLICT (unique_key) WHERE unique_key IS NOT NULL DO NOTHING \
          RETURNING {COLUMNS}"
     )))
@@ -686,6 +969,7 @@ async fn insert_row(
     .bind(scheduled)
     .bind(&row.unique_key)
     .bind(row.unique_states.as_ref().map(json_text).transpose()?)
+    .bind(workflow_id)
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(inserted) = inserted {
@@ -710,7 +994,7 @@ async fn insert_row(
 impl crate::cron::CronStore for Sqlite {
     async fn insert_cron_row(&self, row: crate::insert::Row) -> Result<Inserted, sqlx::Error> {
         let mut conn = self.pool.acquire().await?;
-        insert_row(&mut conn, &row).await
+        insert_row(&mut conn, &row, None).await
     }
 
     async fn read_stored_crons(

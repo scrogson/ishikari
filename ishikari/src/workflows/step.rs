@@ -18,6 +18,16 @@ pub(crate) enum StepStart {
     Compensation,
 }
 
+impl StepStart {
+    /// The state the step's job is inserted in.
+    pub(crate) fn state(self) -> JobState {
+        match self {
+            StepStart::Ready => JobState::Available,
+            StepStart::Waiting | StepStart::Compensation => JobState::Pending,
+        }
+    }
+}
+
 /// A step's job with its type erased, so steps of different types go in one workflow.
 #[async_trait::async_trait]
 pub(crate) trait ErasedStep: Debug + Send + Sync {
@@ -29,6 +39,11 @@ pub(crate) trait ErasedStep: Debug + Send + Sync {
         name: &str,
         start: StepStart,
     ) -> Result<Job, sqlx::Error>;
+
+    /// The step's row, whatever the database: how a backend other than Postgres inserts it.
+    fn row(&self, _name: &str) -> Result<Row, sqlx::Error> {
+        Err(sqlx::Error::Protocol("this step has no row".into()))
+    }
 }
 
 #[async_trait::async_trait]
@@ -44,15 +59,15 @@ where
         name: &str,
         start: StepStart,
     ) -> Result<Job, sqlx::Error> {
-        let opts = InsertOpts::new().meta(serde_json::json!({ "ishikari_step": name }));
-        let state = match start {
-            StepStart::Ready => JobState::Available,
-            StepStart::Waiting | StepStart::Compensation => JobState::Pending,
-        };
-        // A step belongs to its workflow: the worker's uniqueness doesn't apply.
-        let row = Row::new(self, &opts)?.without_unique();
-        insert_row(conn, schema, &row, Some((state, Some(workflow_id))))
+        let row = ErasedStep::row(self, name)?;
+        insert_row(conn, schema, &row, Some((start.state(), Some(workflow_id))))
             .await
             .map(crate::Inserted::into_job)
+    }
+
+    fn row(&self, name: &str) -> Result<Row, sqlx::Error> {
+        let opts = InsertOpts::new().meta(serde_json::json!({ "ishikari_step": name }));
+        // A step belongs to its workflow: the worker's uniqueness doesn't apply.
+        Ok(Row::new(self, &opts)?.without_unique())
     }
 }
