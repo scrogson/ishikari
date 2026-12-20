@@ -35,6 +35,7 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
 
 ### Added
 
+- `ishikari::QueueBuilder`, the type `Queue::builder` returns, is exported, so a host can name it.
 - A SQLite backend, behind the `sqlite` feature (`ishikari::Sqlite`), for one host: embedded apps,
   CLIs, tests and small deployments. Plain jobs, retries, scheduling, uniqueness, pausing, rescue,
   crons (an engine's own, and entries kept with `Crons::of(&sqlite)`), pipelines, DAGs and their

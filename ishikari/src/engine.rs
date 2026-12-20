@@ -245,7 +245,7 @@ impl EngineBuilder {
     /// it.
     ///
     /// Turn it off where `LISTEN` doesn't work, such as through PgBouncer in transaction mode;
-    /// queues then find jobs by polling alone (see [`QueueBuilder::interval`]).
+    /// queues then find jobs by polling alone (see [`QueueBuilder::interval`](crate::QueueBuilder::interval)).
     pub fn listen(mut self, listen: bool) -> Self {
         self.listen = listen;
         self
