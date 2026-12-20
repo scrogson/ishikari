@@ -1,0 +1,53 @@
+-- Ishikari's SQLite schema, the counterpart of Postgres's v01..v13.
+--
+-- Nothing has deployed a SQLite schema, so it is one file that grows with the backend, versioned
+-- by the Postgres version it matches (`PRAGMA user_version`). Timestamps are integer microseconds
+-- since the Unix epoch, so they compare as numbers; arrays and objects are JSON text.
+
+CREATE TABLE IF NOT EXISTS ishikari_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    state TEXT NOT NULL DEFAULT 'available' CHECK (state IN (
+        'pending', 'available', 'scheduled', 'executing',
+        'retryable', 'completed', 'discarded', 'cancelled')),
+    queue TEXT NOT NULL DEFAULT 'default' CHECK (length(queue) > 0 AND length(queue) < 128),
+    worker TEXT NOT NULL CHECK (length(worker) > 0 AND length(worker) < 128),
+    args TEXT NOT NULL DEFAULT '{}',
+    errors TEXT NOT NULL DEFAULT '[]',
+    attempt INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 20 CHECK (max_attempts > 0),
+    attempted_by TEXT,
+    priority INTEGER NOT NULL DEFAULT 0 CHECK (priority >= 0 AND priority <= 3),
+    tags TEXT NOT NULL DEFAULT '[]',
+    meta TEXT NOT NULL DEFAULT '{}',
+    inserted_at INTEGER NOT NULL,
+    scheduled_at INTEGER NOT NULL,
+    attempted_at INTEGER,
+    completed_at INTEGER,
+    discarded_at INTEGER,
+    cancelled_at INTEGER,
+    workflow_id INTEGER,
+    unique_key TEXT,
+    unique_states TEXT,
+    claims INTEGER NOT NULL DEFAULT 0,
+    output TEXT,
+    CONSTRAINT ishikari_jobs_attempt_range CHECK (attempt >= 0 AND attempt <= max_attempts)
+);
+
+CREATE INDEX IF NOT EXISTS ishikari_jobs_state_queue_priority_scheduled_at_id_index
+    ON ishikari_jobs (state, queue, priority, scheduled_at, id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ishikari_jobs_unique_key_index
+    ON ishikari_jobs (unique_key) WHERE unique_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS ishikari_nodes (
+    name TEXT PRIMARY KEY,
+    queues TEXT NOT NULL DEFAULT '[]',
+    started_at INTEGER NOT NULL,
+    heartbeat_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ishikari_queues (
+    name TEXT PRIMARY KEY CHECK (length(name) > 0 AND length(name) < 128),
+    paused_at INTEGER,
+    updated_at INTEGER NOT NULL
+);

@@ -1,5 +1,7 @@
 mod postgres;
 
+#[cfg(feature = "sqlite")]
+pub(crate) use postgres::error_record;
 pub(crate) use postgres::qualified;
 pub use postgres::{ErrorKind, PausedQueue, Postgres};
 

@@ -356,17 +356,17 @@ where
 
 /// One job's column values.
 pub(crate) struct Row {
-    queue: String,
-    worker: Cow<'static, str>,
-    args: serde_json::Value,
-    max_attempts: i32,
-    priority: i32,
-    tags: Vec<String>,
-    meta: serde_json::Value,
+    pub(crate) queue: String,
+    pub(crate) worker: Cow<'static, str>,
+    pub(crate) args: serde_json::Value,
+    pub(crate) max_attempts: i32,
+    pub(crate) priority: i32,
+    pub(crate) tags: Vec<String>,
+    pub(crate) meta: serde_json::Value,
     /// When the caller scheduled it; `None` is the database's `now()`.
-    scheduled_at: Option<DateTime<Utc>>,
-    unique_key: Option<String>,
-    unique_states: Option<Vec<String>>,
+    pub(crate) scheduled_at: Option<DateTime<Utc>>,
+    pub(crate) unique_key: Option<String>,
+    pub(crate) unique_states: Option<Vec<String>>,
 }
 
 impl Row {
