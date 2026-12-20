@@ -1560,6 +1560,31 @@ impl Worker for CancelsItself {
     }
 }
 
+/// Gates opened so far (see `Gated`).
+static OPEN_GATES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Open `gate`: the `Gated` jobs waiting on it complete.
+fn open_gate(gate: &str) {
+    OPEN_GATES.lock().unwrap().push(gate.to_string());
+}
+
+/// Runs until the test opens its gate (each scenario its own, as both backends' run at once).
+#[ishikari::job]
+#[derive(Clone)]
+struct Gated {
+    gate: String,
+}
+
+#[ishikari::worker]
+impl Worker for Gated {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        while !OPEN_GATES.lock().unwrap().contains(&self.gate) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Complete::default().into()
+    }
+}
+
 /// Never runs: no engine in these tests works its queue.
 #[ishikari::job]
 #[derive(Clone)]
@@ -1955,13 +1980,15 @@ async fn cancelling_a_saga_waits_for_its_running_step_then_undoes_it<H: Harness>
 async fn a_sweep_during_a_rollback_leaves_it_alone<H: Harness>() {
     let Some(h) = H::start().await else { return };
     let backend = h.backend();
+    // Step 3's compensation runs until the sweeps are over.
+    let gate = uuid::Uuid::new_v4().to_string();
     let wf = Saga::new("book-trip")
         .step(Book { millis: 0 })
         .compensate(Book { millis: 0 })
         .step(Book { millis: 0 })
         .compensate(Book { millis: 0 })
         .step(Book { millis: 0 })
-        .compensate(Book { millis: 1500 })
+        .compensate(Gated { gate: gate.clone() })
         .step(StepFails)
         .no_compensate()
         .run(backend.pool())
@@ -2007,6 +2034,7 @@ async fn a_sweep_during_a_rollback_leaves_it_alone<H: Harness>() {
         "the sweeps changed nothing"
     );
 
+    open_gate(&gate);
     assert_eq!(
         saga_finished(&backend, wf.id).await,
         WorkflowState::Compensated
@@ -2345,5 +2373,83 @@ async fn a_saga_is_inserted_in_the_callers_transaction<H: Harness>() {
         WorkflowState::Completed
     );
     engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+/// Pruning deletes a finished saga's steps itself, on a connection that doesn't enforce foreign
+/// keys too (`Sqlite::new` takes any pool), where the cascade wouldn't.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn pruning_a_saga_without_foreign_keys_deletes_its_steps() {
+    deadline(pruned_saga_steps_go_without_foreign_keys()).await
+}
+
+#[cfg(feature = "sqlite")]
+async fn pruned_saga_steps_go_without_foreign_keys() {
+    let h = SqliteHarness::start().await.expect("SQLite needs no setup");
+    let options =
+        h.0.to_str()
+            .unwrap()
+            .parse::<sqlx::sqlite::SqliteConnectOptions>()
+            .unwrap()
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5))
+            .foreign_keys(false);
+    let backend = ishikari::Sqlite::new(
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(options)
+            .await
+            .unwrap(),
+    );
+    let enforced: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+        .fetch_one(backend.pool())
+        .await
+        .unwrap();
+    assert_eq!(enforced, 0, "foreign keys are off");
+    let wf = Saga::new("book-trip")
+        .step(Report)
+        .compensate(Report)
+        .step(StepFails)
+        .no_compensate()
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let first = backend.claim("default", "node", 10).await.unwrap();
+    assert!(backend.complete(&first[0], None).await.unwrap());
+    let second = backend.claim("default", "node", 10).await.unwrap();
+    assert!(backend
+        .error(
+            &second[0],
+            ErrorKind::Error,
+            "step failed",
+            chrono::Utc::now()
+        )
+        .await
+        .unwrap());
+    let comp = backend.claim("default", "node", 10).await.unwrap();
+    assert!(backend.complete(&comp[0], None).await.unwrap());
+    assert_eq!(
+        progress(&backend, wf.id).await.workflow.state,
+        WorkflowState::Compensated
+    );
+    let saga_rows = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ishikari_saga_steps")
+            .fetch_one(backend.pool())
+            .await
+            .unwrap()
+    };
+    assert_eq!(saga_rows().await, 2);
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        backend.prune(Duration::from_millis(10), 100).await.unwrap(),
+        3
+    );
+    assert!(Workflow::progress(backend.pool(), wf.id, None)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(saga_rows().await, 0, "its saga steps went with it");
+    backend.pool().close().await;
     h.finish().await;
 }

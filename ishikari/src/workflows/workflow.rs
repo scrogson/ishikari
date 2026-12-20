@@ -197,7 +197,8 @@ impl Workflow {
     }
 
     /// Mark the workflow as cancelled; see [`Workflow::set_state`]. Its jobs are left as they
-    /// are: to cancel a saga, see [`crate::Postgres::cancel_saga`].
+    /// are: to cancel a saga, see [`crate::Postgres::cancel_saga`] (or `Sqlite::cancel_saga`, with
+    /// the `sqlite` feature).
     pub async fn cancel(
         pool: impl sqlx::PgExecutor<'_>,
         id: i64,
