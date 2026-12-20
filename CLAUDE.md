@@ -108,11 +108,11 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   `Context`) is cancelled when its job moves on (checked each interval), at its timeout and on
   shutdown, where a run that then fails is given back.
 - **`insert.rs`**: `insert`, `insert_with`, `insert_all`, `InsertOpts`, `Unique`, `Inserted`.
-- **`cron.rs`**: `Cron` entries, inserted once per slot through a unique key. `Crons<B = Postgres>`
-  (methods per backend: `impl Crons<Postgres>` here) keeps entries in `ishikari_crons`
-  (`CronEntry` to put, `StoredCron` read back), put, paused and deleted while engines run
-  (`*_in` in the caller's transaction): each cron check (`Checks`) reads them again and runs them
-  beside the engine's own, none before its `updated_at`, each slot inserted under a shared lock
+- **`cron.rs`**: `Cron` entries, inserted once per slot through a unique key. `Crons`
+  (`Crons::new(pg_pool)`, or `Crons::of(&backend)`; its pool erased, its statements in
+  `database::sealed::Store`) keeps entries in `ishikari_crons` (`CronEntry` to put, `StoredCron`
+  read back), put, paused and deleted while engines run (`*_in` in the caller's transaction):
+  each cron check (`Checks`) reads them again and runs them beside the engine's own, none before its `updated_at`, each slot inserted under a shared lock
   on its row (`SKIP LOCKED`: a row a transaction holds waits for the next check) so no slot
   follows a delete or pause; while they can't be read, those read last are tried. `CatchUp` picks
   which missed slots are inserted: for an entry the node hadn't read (put, changed or resumed),
