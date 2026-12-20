@@ -43,7 +43,7 @@ pub struct InsertOpts {
     tags: Vec<String>,
     meta: Option<serde_json::Value>,
     unique: Option<Unique>,
-    schema: Option<String>,
+    pub(crate) schema: Option<String>,
 }
 
 impl InsertOpts {
@@ -107,13 +107,6 @@ impl InsertOpts {
     /// Panics unless `schema` is [valid](crate::migrations::is_valid_schema).
     pub fn schema(mut self, schema: impl Into<String>) -> Self {
         self.schema = Some(crate::migrations::checked_schema(schema));
-        self
-    }
-
-    pub(crate) fn schema_or(mut self, schema: Option<&str>) -> Self {
-        if self.schema.is_none() {
-            self.schema = schema.map(str::to_string);
-        }
         self
     }
 }
@@ -354,8 +347,9 @@ where
     Ok(inserted)
 }
 
-/// One job's column values.
-pub(crate) struct Row {
+/// One job's column values. `pub` only to appear in the sealed backend traits; the module is
+/// private, so nothing outside the crate can name it.
+pub struct Row {
     pub(crate) queue: String,
     pub(crate) worker: Cow<'static, str>,
     pub(crate) args: serde_json::Value,

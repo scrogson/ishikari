@@ -239,51 +239,22 @@ pub struct StepProgress {
 }
 
 impl Workflow {
-    /// The workflow `id` with every step, or `None` when there is no such workflow.
+    /// The workflow `id` with every step, or `None` when there is no such workflow. Reads
+    /// Postgres or, with the `sqlite` feature, SQLite (which has no schemas: one given is an
+    /// error).
     pub fn progress<'c, A>(
         conn: A,
         id: i64,
         schema: Option<&'c str>,
     ) -> futures::future::BoxFuture<'c, super::error::Result<Option<WorkflowProgress>>>
     where
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
+        A: sqlx::Acquire<'c> + Send + 'c,
+        A::Database: super::WorkflowDatabase,
     {
-        Box::pin(Self::read_progress(conn, id, schema))
-    }
-
-    async fn read_progress<'c, A>(
-        conn: A,
-        id: i64,
-        schema: Option<&'c str>,
-    ) -> super::error::Result<Option<WorkflowProgress>>
-    where
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
-    {
-        let mut conn = conn.acquire().await?;
-        let Some(workflow) = Self::get(&mut *conn, id, schema).await? else {
-            return Ok(None);
-        };
-        let table = |t: &str| crate::engine::qualified(schema, t);
-        let (jobs, deps) = (table("ishikari_jobs"), table("ishikari_job_dependencies"));
-        let steps = sqlx::query_as::<_, StepProgress>(sqlx::AssertSqlSafe(format!(
-            r#"
-            SELECT coalesce(j.meta->>'ishikari_step', j.id::text) AS name,
-                   j.id AS job_id, j.worker, j.state, j.attempt, j.max_attempts, j.errors,
-                   coalesce(
-                       (SELECT array_agg(coalesce(u.meta->>'ishikari_step', u.id::text) ORDER BY u.id)
-                        FROM {deps} d JOIN {jobs} u ON u.id = d.depends_on_job_id
-                        WHERE d.job_id = j.id),
-                       ARRAY[]::text[]) AS depends_on,
-                   j.inserted_at, j.scheduled_at, j.attempted_at, j.completed_at,
-                   j.discarded_at, j.cancelled_at
-            FROM {jobs} j
-            WHERE j.workflow_id = $1
-            ORDER BY j.id
-            "#
-        )))
-        .bind(id)
-        .fetch_all(&mut *conn)
-        .await?;
-        Ok(Some(WorkflowProgress { workflow, steps }))
+        Box::pin(async move {
+            let mut conn = conn.acquire().await?;
+            <A::Database as super::store::sealed::Store>::read_progress(&mut *conn, id, schema)
+                .await
+        })
     }
 }

@@ -6,55 +6,33 @@ mod common;
 
 use common::{eventually, TestDb};
 use ishikari::prelude::*;
-use ishikari::{
-    Backend, Cron, CronEntry, Crons, Engine, InsertOpts, JobState, Postgres, Queue, StoredCron,
-    Unique,
+use ishikari::workflows::{
+    Dag, Pipeline, Workflow, WorkflowDatabase, WorkflowProgress, WorkflowState,
 };
+use ishikari::{Backend, Cron, Engine, ErrorKind, InsertOpts, JobState, Postgres, Queue, Unique};
 use std::time::Duration;
 
 /// A fresh, migrated store of one backend, and how to look inside it.
 trait Harness: Sized {
-    type B: Backend;
+    type B: Backend<Db: WorkflowDatabase> + Clone;
 
     /// `None` when database tests are switched off.
     async fn start() -> Option<Self>;
     fn backend(&self) -> Self::B;
     async fn finish(self);
 
-    /// `Crons` has each backend's methods, not methods generic over the backend.
-    async fn put_cron(&self, entry: &CronEntry) -> StoredCron;
-    async fn get_cron(&self, name: &str) -> Option<StoredCron>;
-    async fn delete_cron(&self, name: &str) -> bool;
-    async fn pause_cron(&self, name: &str) -> bool;
-    async fn resume_cron(&self, name: &str) -> bool;
-    async fn crons_by_prefix(&self, prefix: &str) -> Vec<StoredCron>;
-}
+    /// A transaction on `backend`'s pool that can write at once (SQLite's `BEGIN IMMEDIATE`).
+    async fn begin(
+        &self,
+        backend: &Self::B,
+    ) -> sqlx::Transaction<'static, <Self::B as Backend>::Db>;
 
-/// `Harness`'s cron methods, the same for each backend's `Crons`.
-macro_rules! cron_shims {
-    () => {
-        async fn put_cron(&self, entry: &CronEntry) -> StoredCron {
-            Crons::of(&self.backend()).put(entry).await.unwrap()
-        }
-        async fn get_cron(&self, name: &str) -> Option<StoredCron> {
-            Crons::of(&self.backend()).get(name).await.unwrap()
-        }
-        async fn delete_cron(&self, name: &str) -> bool {
-            Crons::of(&self.backend()).delete(name).await.unwrap()
-        }
-        async fn pause_cron(&self, name: &str) -> bool {
-            Crons::of(&self.backend()).pause(name).await.unwrap()
-        }
-        async fn resume_cron(&self, name: &str) -> bool {
-            Crons::of(&self.backend()).resume(name).await.unwrap()
-        }
-        async fn crons_by_prefix(&self, prefix: &str) -> Vec<StoredCron> {
-            Crons::of(&self.backend())
-                .list_by_prefix(prefix)
-                .await
-                .unwrap()
-        }
-    };
+    /// Mark job `id` completed behind the engine's back, as an older ishikari or a crash part
+    /// way might leave it: nothing it releases or finishes is.
+    async fn complete_behind(&self, id: i64);
+
+    /// How many dependency rows and jobs there are.
+    async fn rows(&self) -> (i64, i64);
 }
 
 struct PostgresHarness(TestDb);
@@ -74,7 +52,29 @@ impl Harness for PostgresHarness {
         self.0.finish().await
     }
 
-    cron_shims!();
+    async fn begin(&self, backend: &Postgres) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        backend.pool().begin().await.unwrap()
+    }
+
+    async fn complete_behind(&self, id: i64) {
+        sqlx::query(
+            "UPDATE ishikari_jobs SET state = 'completed', completed_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&self.0.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn rows(&self) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM ishikari_job_dependencies), \
+                    (SELECT count(*) FROM ishikari_jobs)",
+        )
+        .fetch_one(&self.0.pool)
+        .await
+        .unwrap()
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -112,10 +112,35 @@ impl Harness for SqliteHarness {
         }
     }
 
-    cron_shims!();
+    async fn begin(&self, backend: &ishikari::Sqlite) -> sqlx::Transaction<'static, sqlx::Sqlite> {
+        backend.pool().begin_with("BEGIN IMMEDIATE").await.unwrap()
+    }
+
+    async fn complete_behind(&self, id: i64) {
+        let now = chrono::Utc::now().timestamp_micros();
+        sqlx::query(
+            "UPDATE ishikari_jobs SET state = 'completed', completed_at = ?2 WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(self.backend().pool())
+        .await
+        .unwrap();
+    }
+
+    async fn rows(&self) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM ishikari_job_dependencies), \
+                    (SELECT count(*) FROM ishikari_jobs)",
+        )
+        .fetch_one(self.backend().pool())
+        .await
+        .unwrap()
+    }
 }
 
 #[ishikari::job]
+#[derive(Clone)]
 struct Report;
 
 #[ishikari::worker]
@@ -128,6 +153,7 @@ impl Worker for Report {
 }
 
 #[ishikari::job]
+#[derive(Clone)]
 struct Fails;
 
 #[ishikari::worker(max_attempts = 2)]
@@ -142,6 +168,7 @@ impl Worker for Fails {
 }
 
 #[ishikari::job]
+#[derive(Clone)]
 struct Snoozes;
 
 #[ishikari::worker(max_attempts = 1)]
@@ -161,18 +188,18 @@ impl Worker for Cancels {
     }
 }
 
-fn engine<B: Backend>(backend: B) -> Engine<B> {
+fn engine<B: Backend>(backend: B) -> Engine {
     Engine::builder("backends")
         .with_queue(Queue::builder("default").interval(Duration::from_millis(20)))
         .stager_interval(Duration::from_millis(20))
         .start(backend)
 }
 
-async fn state<B: Backend>(engine: &Engine<B>, id: i64) -> JobState {
+async fn state(engine: &Engine, id: i64) -> JobState {
     engine.job(id).await.unwrap().expect("the job").state
 }
 
-async fn wait_for<B: Backend>(engine: &Engine<B>, id: i64, want: JobState) {
+async fn wait_for(engine: &Engine, id: i64, want: JobState) {
     eventually(
         &format!("job {id} is {want:?}"),
         Duration::from_secs(10),
@@ -215,7 +242,7 @@ async fn a_scheduled_job_runs_when_it_is_due<H: Harness>() {
     let engine = engine(h.backend());
     let opts = InsertOpts::new().schedule_in(Duration::from_millis(1500));
     let id = engine
-        .insert_with(Report, opts, engine.storage().pool())
+        .insert_with(Report, opts)
         .await
         .unwrap()
         .into_job()
@@ -256,7 +283,7 @@ async fn a_waiting_job_can_be_cancelled_and_retried<H: Harness>() {
     let engine = engine(h.backend());
     let opts = InsertOpts::new().schedule_in(Duration::from_secs(3600));
     let id = engine
-        .insert_with(Report, opts, engine.storage().pool())
+        .insert_with(Report, opts)
         .await
         .unwrap()
         .into_job()
@@ -291,13 +318,13 @@ async fn a_paused_queue_keeps_its_jobs_until_resumed<H: Harness>() {
     let id = engine.insert(Report).await.unwrap().id;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(state(&engine, id).await, JobState::Available);
-    let paused = engine.storage().paused_queues().await.unwrap();
+    let paused = engine.paused_queues().await.unwrap();
     assert_eq!(paused.len(), 1);
     assert_eq!(paused[0].queue, "default");
 
     assert!(engine.resume_queue("default").await.unwrap());
     wait_for(&engine, id, JobState::Completed).await;
-    assert!(engine.storage().paused_queues().await.unwrap().is_empty());
+    assert!(engine.paused_queues().await.unwrap().is_empty());
     engine.shutdown(Duration::from_secs(1)).await;
     h.finish().await;
 }
@@ -370,17 +397,17 @@ async fn a_job_whose_node_stopped_is_rescued<H: Harness>() {
     h.finish().await;
 }
 
-/// The slots of the cron `name`'s jobs, in id order. Ids are scanned from 1 (each store is fresh)
+/// The slots of the `tick` cron's jobs, in id order. Ids are scanned from 1 (each store is fresh)
 /// until 50 in a row are missing: a unique insert that found its slot taken uses up an id on
 /// Postgres, and can retry, so gaps are expected.
-async fn cron_slots<B: Backend>(backend: &B, name: &str) -> Vec<String> {
+async fn tick_slots<B: Backend>(backend: &B) -> Vec<String> {
     let (mut slots, mut missing, mut id) = (Vec::new(), 0, 1);
     while missing < 50 {
         match backend.job(id).await.unwrap() {
             Some(job) => {
                 missing = 0;
                 let meta = job.meta.unwrap_or_default();
-                if meta["cron"] == name {
+                if meta["cron"] == "tick" {
                     slots.push(meta["slot"].as_str().unwrap().to_string());
                 }
             }
@@ -408,10 +435,10 @@ async fn two_engines_insert_each_cron_slot_once<H: Harness>() {
     eventually(
         "cron slots are inserted",
         Duration::from_secs(30),
-        || async { cron_slots(&backend, "tick").await.len() >= 5 },
+        || async { tick_slots(&backend).await.len() >= 5 },
     )
     .await;
-    let mut slots = cron_slots(&backend, "tick").await;
+    let mut slots = tick_slots(&backend).await;
     let count = slots.len();
     slots.sort();
     slots.dedup();
@@ -444,163 +471,593 @@ async fn finished_jobs_are_pruned_after_a_while<H: Harness>() {
     h.finish().await;
 }
 
-/// An engine that runs no queue, so each cron slot's job stays to be counted, and checks the
-/// stored entries every 100ms.
-fn cron_engine<B: Backend>(backend: B) -> Engine<B> {
-    Engine::builder("crons")
-        .cron_interval(Duration::from_millis(100))
-        .cron_catch_up(Duration::from_secs(3))
-        .start(backend)
-}
-
-fn every_second(name: &str) -> CronEntry {
-    CronEntry::new(name, "* * * * * *", &Report).unwrap()
-}
-
-fn after(slots: &[String], at: chrono::DateTime<chrono::Utc>) -> bool {
-    slots
-        .iter()
-        .all(|slot| slot.parse::<chrono::DateTime<chrono::Utc>>().unwrap() > at)
-}
-
-/// How long to watch that an entry inserts no more slots: several of its (one a second).
-const QUIET: Duration = Duration::from_millis(2500);
-
-async fn a_stored_cron_put_while_engines_run_inserts_its_slots<H: Harness>() {
-    let Some(h) = H::start().await else { return };
-    let engine = cron_engine(h.backend());
-    let backend = h.backend();
-    let put = h.put_cron(&every_second("stored")).await;
-    eventually(
-        "stored cron slots are inserted",
-        Duration::from_secs(30),
-        || async { cron_slots(&backend, "stored").await.len() >= 3 },
-    )
-    .await;
-    let mut slots = cron_slots(&backend, "stored").await;
-    assert!(
-        after(&slots, put.updated_at()),
-        "no slot from before the put"
-    );
-    let count = slots.len();
-    slots.sort();
-    slots.dedup();
-    assert_eq!(slots.len(), count, "no slot twice");
-    engine.shutdown(Duration::from_secs(1)).await;
-    h.finish().await;
-}
-
-async fn a_deleted_stored_cron_inserts_no_more_slots<H: Harness>() {
-    let Some(h) = H::start().await else { return };
-    let engine = cron_engine(h.backend());
-    let backend = h.backend();
-    h.put_cron(&every_second("stored")).await;
-    eventually(
-        "a stored cron slot is inserted",
-        Duration::from_secs(30),
-        || async { !cron_slots(&backend, "stored").await.is_empty() },
-    )
-    .await;
-    assert!(h.delete_cron("stored").await);
-    let count = cron_slots(&backend, "stored").await.len();
-    tokio::time::sleep(QUIET).await;
-    assert_eq!(cron_slots(&backend, "stored").await.len(), count);
-    assert!(!h.delete_cron("stored").await, "already deleted");
-    engine.shutdown(Duration::from_secs(1)).await;
-    h.finish().await;
-}
-
-async fn a_paused_stored_cron_inserts_nothing_until_resumed<H: Harness>() {
-    let Some(h) = H::start().await else { return };
-    let engine = cron_engine(h.backend());
-    let backend = h.backend();
-    h.put_cron(&every_second("stored")).await;
-    eventually(
-        "a stored cron slot is inserted",
-        Duration::from_secs(30),
-        || async { !cron_slots(&backend, "stored").await.is_empty() },
-    )
-    .await;
-    assert!(h.pause_cron("stored").await);
-    let paused = h.get_cron("stored").await.unwrap();
-    assert!(paused.paused());
-    let before = cron_slots(&backend, "stored").await;
-    tokio::time::sleep(QUIET).await;
-    assert_eq!(cron_slots(&backend, "stored").await, before);
-
-    assert!(h.resume_cron("stored").await);
-    let resumed = h.get_cron("stored").await.unwrap();
-    assert!(!resumed.paused());
-    eventually(
-        "the resumed cron inserts slots again",
-        Duration::from_secs(30),
-        || async { cron_slots(&backend, "stored").await.len() > before.len() },
-    )
-    .await;
-    // None of those while it was paused is caught up.
-    let slots = cron_slots(&backend, "stored").await;
-    assert!(after(&slots[before.len()..], resumed.updated_at()));
-    engine.shutdown(Duration::from_secs(1)).await;
-    h.finish().await;
-}
-
-async fn a_stored_cron_changes_only_when_put_differently<H: Harness>() {
-    let Some(h) = H::start().await else { return };
-    let first = h.put_cron(&every_second("tenant-a:digest")).await;
-    let again = h.put_cron(&every_second("tenant-a:digest")).await;
-    assert_eq!(again.updated_at(), first.updated_at(), "nothing changed");
-    assert_eq!(again.inserted_at(), first.inserted_at());
-
-    let changed = h
-        .put_cron(
-            &every_second("tenant-a:digest")
-                .queue("reports")
-                .tag("daily"),
-        )
-        .await;
-    assert!(changed.updated_at() > first.updated_at());
-    assert_eq!(changed.inserted_at(), first.inserted_at());
-    assert_eq!(
-        (changed.queue(), changed.tags()),
-        ("reports", &["daily".to_string()][..])
-    );
-
-    assert!(h.pause_cron("tenant-a:digest").await);
-    let paused = h.get_cron("tenant-a:digest").await.unwrap();
-    assert!(paused.updated_at() > changed.updated_at());
-    assert!(!h.pause_cron("missing").await);
-    let put = h
-        .put_cron(
-            &every_second("tenant-a:digest")
-                .queue("reports")
-                .tag("daily"),
-        )
-        .await;
-    assert!(put.paused(), "a paused entry stays paused");
-    assert_eq!(put.updated_at(), paused.updated_at());
-
-    h.put_cron(&every_second("Tenant-A:other")).await;
-    h.put_cron(&every_second("tenant-b:digest")).await;
-    let names: Vec<_> = h
-        .crons_by_prefix("tenant-a:")
+/// Workflow `id` and its steps.
+async fn progress<B: Backend<Db: WorkflowDatabase>>(backend: &B, id: i64) -> WorkflowProgress {
+    Workflow::progress(backend.pool(), id, None)
         .await
+        .unwrap()
+        .expect("the workflow")
+}
+
+/// Each step's name and state, in the order they were inserted.
+fn step_states(progress: &WorkflowProgress) -> Vec<(String, JobState)> {
+    progress
+        .steps
         .iter()
-        .map(|c| c.name().to_string())
-        .collect();
-    assert_eq!(names, ["tenant-a:digest"]);
+        .map(|s| (s.name.clone(), s.state))
+        .collect()
+}
+
+fn named(steps: &[(&str, JobState)]) -> Vec<(String, JobState)> {
+    steps.iter().map(|(n, s)| (n.to_string(), *s)).collect()
+}
+
+async fn a_pipeline_runs_its_steps_in_order<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    // The host keeps its backend: workflows run on its pool, in the caller's transaction or not.
+    let backend = h.backend();
+    let engine = engine(backend.clone());
+    let workflow = Pipeline::new("three")
+        .step(Report)
+        .step(Report)
+        .step(Report)
+        .run(backend.pool())
+        .await
+        .unwrap();
+    assert_eq!(workflow.state, WorkflowState::Running);
+    eventually(
+        "the pipeline completes",
+        Duration::from_secs(10),
+        || async {
+            progress(&backend, workflow.id).await.workflow.state == WorkflowState::Completed
+        },
+    )
+    .await;
+    let done = progress(&backend, workflow.id).await;
+    assert!(done.workflow.completed_at.is_some());
+    assert_eq!(
+        step_states(&done),
+        named(&[
+            ("1", JobState::Completed),
+            ("2", JobState::Completed),
+            ("3", JobState::Completed)
+        ])
+    );
+    let depends: Vec<Vec<String>> = done.steps.iter().map(|s| s.depends_on.clone()).collect();
+    assert_eq!(
+        depends,
+        [vec![], vec!["1".to_string()], vec!["2".to_string()]]
+    );
+    for pair in done.steps.windows(2) {
+        assert!(
+            pair[1].attempted_at.unwrap() >= pair[0].completed_at.unwrap(),
+            "step {} ran before step {} completed",
+            pair[1].name,
+            pair[0].name
+        );
+    }
+    engine.shutdown(Duration::from_secs(1)).await;
     h.finish().await;
+}
+
+async fn a_dag_step_runs_only_after_both_its_upstreams<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    // No engine: each step is claimed and completed here, one at a time.
+    let workflow = Dag::new("join")
+        .add("a", Report)
+        .add("b", Report)
+        .add_after("c", Report, ["a", "b"])
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let start = progress(&backend, workflow.id).await;
+    assert_eq!(
+        step_states(&start),
+        named(&[
+            ("a", JobState::Available),
+            ("b", JobState::Available),
+            ("c", JobState::Pending)
+        ])
+    );
+    assert_eq!(start.steps[2].depends_on, ["a", "b"]);
+
+    let claimed = backend.claim("default", "node", 10).await.unwrap();
+    assert_eq!(claimed.len(), 2, "the join step waits");
+    assert!(backend.complete(&claimed[0], None).await.unwrap());
+    let half = progress(&backend, workflow.id).await;
+    assert_eq!(
+        half.steps[2].state,
+        JobState::Pending,
+        "one upstream is running"
+    );
+    assert_eq!(half.workflow.state, WorkflowState::Running);
+
+    assert!(backend.complete(&claimed[1], None).await.unwrap());
+    assert_eq!(
+        progress(&backend, workflow.id).await.steps[2].state,
+        JobState::Available
+    );
+    let last = backend.claim("default", "node", 10).await.unwrap();
+    assert_eq!(last.len(), 1);
+    assert!(backend.complete(&last[0], None).await.unwrap());
+    let done = progress(&backend, workflow.id).await;
+    assert_eq!(done.workflow.state, WorkflowState::Completed);
+    assert!(done.workflow.completed_at.is_some());
+    h.finish().await;
+}
+
+async fn a_discarded_step_cancels_its_dependents_and_fails_the_workflow<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let workflow = Pipeline::new("fails")
+        .step(Fails)
+        .step(Report)
+        .step(Report)
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    // Fails has two attempts: retryable after the first, discarded after the second.
+    let first = backend.claim("default", "node", 10).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(backend
+        .error(&first[0], ErrorKind::Error, "nope", now)
+        .await
+        .unwrap());
+    let retrying = progress(&backend, workflow.id).await;
+    assert_eq!(retrying.steps[0].state, JobState::Retryable);
+    assert_eq!(retrying.steps[1].state, JobState::Pending);
+    assert_eq!(retrying.workflow.state, WorkflowState::Running);
+    assert_eq!(backend.stage(10).await.unwrap(), 1);
+    let second = backend.claim("default", "node", 10).await.unwrap();
+    assert_eq!(second.len(), 1);
+    assert!(backend
+        .error(&second[0], ErrorKind::Error, "nope", now)
+        .await
+        .unwrap());
+
+    let failed = progress(&backend, workflow.id).await;
+    assert_eq!(
+        step_states(&failed),
+        named(&[
+            ("1", JobState::Discarded),
+            ("2", JobState::Cancelled),
+            ("3", JobState::Cancelled)
+        ])
+    );
+    assert_eq!(failed.steps[0].errors.len(), 2);
+    assert_eq!(failed.workflow.state, WorkflowState::Failed);
+    assert!(failed.workflow.completed_at.is_some());
+
+    // Retried, the step runs again, what its failure cancelled waits again, and so does the
+    // workflow.
+    assert!(backend.retry_job(failed.steps[0].job_id).await.unwrap());
+    let again = progress(&backend, workflow.id).await;
+    assert_eq!(
+        step_states(&again),
+        named(&[
+            ("1", JobState::Available),
+            ("2", JobState::Pending),
+            ("3", JobState::Pending)
+        ])
+    );
+    assert_eq!(again.workflow.state, WorkflowState::Running);
+    assert!(again.workflow.completed_at.is_none());
+    h.finish().await;
+}
+
+async fn cancelling_a_step_cancels_what_depends_on_it<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let workflow = Dag::new("chain")
+        .add("a", Report)
+        .add("side", Report)
+        .add_after("b", Report, ["a"])
+        .add_after("c", Report, ["b"])
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let a = progress(&backend, workflow.id).await.steps[0].job_id;
+    assert!(backend.cancel_job(a, Some("not needed")).await.unwrap());
+    let cancelled = progress(&backend, workflow.id).await;
+    assert_eq!(
+        step_states(&cancelled),
+        named(&[
+            ("a", JobState::Cancelled),
+            ("side", JobState::Available),
+            ("b", JobState::Cancelled),
+            ("c", JobState::Cancelled)
+        ])
+    );
+    assert_eq!(cancelled.workflow.state, WorkflowState::Failed);
+    h.finish().await;
+}
+
+async fn the_resolver_cancels_what_a_rescued_step_left_behind<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    // Snoozes has one attempt: rescued, it's discarded without failing its workflow (the
+    // rescue doesn't), which the resolver then does.
+    let workflow = Pipeline::new("rescued")
+        .step(Snoozes)
+        .step(Report)
+        .run(backend.pool())
+        .await
+        .unwrap();
+    backend.claim("default", "lost-node", 10).await.unwrap();
+    backend
+        .heartbeat("lost-node", &["default".into()])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let rescued = backend
+        .rescue(Duration::from_millis(20), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(rescued.len(), 1);
+    let left = progress(&backend, workflow.id).await;
+    assert_eq!(left.steps[0].state, JobState::Discarded);
+    assert_eq!(left.steps[1].state, JobState::Pending);
+
+    // Two engines' resolvers on one store sweep at once.
+    let other = h.backend();
+    let resolvers = [
+        backend.start_resolver(Duration::from_millis(50)),
+        other.start_resolver(Duration::from_millis(50)),
+    ];
+    eventually(
+        "the resolver fails the workflow",
+        Duration::from_secs(10),
+        || async {
+            let now = progress(&backend, workflow.id).await;
+            now.workflow.state == WorkflowState::Failed && now.steps[1].state == JobState::Cancelled
+        },
+    )
+    .await;
+    resolvers.iter().for_each(|r| r.abort());
+    let done = progress(&backend, workflow.id).await;
+    assert_eq!(done.steps[1].attempt, 0, "the cancelled step never ran");
+    h.finish().await;
+}
+
+async fn a_finished_workflow_is_pruned_with_its_steps<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let workflow = Pipeline::new("one")
+        .step(Report)
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let claimed = backend.claim("default", "node", 1).await.unwrap();
+    assert!(backend.complete(&claimed[0], None).await.unwrap());
+    assert_eq!(
+        progress(&backend, workflow.id).await.workflow.state,
+        WorkflowState::Completed
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        backend.prune(Duration::from_millis(10), 10).await.unwrap(),
+        1
+    );
+    assert!(Workflow::progress(backend.pool(), workflow.id, None)
+        .await
+        .unwrap()
+        .is_none());
+    h.finish().await;
+}
+
+async fn two_engines_run_a_fan_in_once<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = |name: &str| {
+        Engine::builder(name)
+            .with_queue(
+                Queue::builder("default")
+                    .concurrency(4)
+                    .interval(Duration::from_millis(20)),
+            )
+            .stager_interval(Duration::from_millis(20))
+            .resolver_interval(Duration::from_millis(50))
+            .start(h.backend())
+    };
+    let (a, b) = (engine("a"), engine("b"));
+    let upstreams: Vec<String> = (0..8).map(|i| format!("up{i}")).collect();
+    let dag = upstreams
+        .iter()
+        .fold(Dag::new("fan-in"), |dag, name| {
+            dag.add(name.as_str(), Report)
+        })
+        .add_after("join", Report, upstreams.clone());
+    let backend = h.backend();
+    let workflow = dag.run(backend.pool()).await.unwrap();
+    eventually("the fan-in completes", Duration::from_secs(20), || async {
+        progress(&backend, workflow.id).await.workflow.state == WorkflowState::Completed
+    })
+    .await;
+    let done = progress(&backend, workflow.id).await;
+    let join = done.steps.last().unwrap();
+    assert_eq!((join.name.as_str(), join.attempt), ("join", 1));
+    assert_eq!(join.depends_on, upstreams);
+    let last_upstream = done.steps[..8]
+        .iter()
+        .map(|s| s.completed_at.unwrap())
+        .max()
+        .unwrap();
+    assert!(join.attempted_at.unwrap() >= last_upstream);
+    a.shutdown(Duration::from_secs(1)).await;
+    b.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_join_is_released_once_when_its_upstreams_complete_together<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    // Two connections (pools, on SQLite) complete the two upstreams at once, many times over.
+    let (one, two) = (h.backend(), h.backend());
+    for round in 0..20 {
+        let workflow = Dag::new("join")
+            .add("a", Report)
+            .add("b", Report)
+            .add_after("c", Report, ["a", "b"])
+            .run(one.pool())
+            .await
+            .unwrap();
+        let claimed = one.claim("default", "node", 10).await.unwrap();
+        assert_eq!(claimed.len(), 2, "round {round}: the join waits");
+        let (a, b) = tokio::join!(
+            one.complete(&claimed[0], None),
+            two.complete(&claimed[1], None)
+        );
+        assert!(a.unwrap() && b.unwrap());
+        let both = progress(&one, workflow.id).await;
+        assert_eq!(both.steps[2].state, JobState::Available, "round {round}");
+        let join = one.claim("default", "node", 10).await.unwrap();
+        assert_eq!(join.len(), 1, "round {round}: the join is released once");
+        assert_eq!(join[0].attempt, 1);
+        assert!(two.complete(&join[0], None).await.unwrap());
+        assert!(
+            one.claim("default", "node", 10).await.unwrap().is_empty(),
+            "round {round}: nothing runs twice"
+        );
+        assert_eq!(
+            progress(&one, workflow.id).await.workflow.state,
+            WorkflowState::Completed
+        );
+    }
+    h.finish().await;
+}
+
+async fn pruning_a_finished_workflow_removes_its_dependency_rows<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let finished = Dag::new("diamond")
+        .add("a", Report)
+        .add_after("b", Report, ["a"])
+        .add_after("c", Report, ["a"])
+        .add_after("d", Report, ["b", "c"])
+        .run(backend.pool())
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        for job in backend.claim("default", "node", 10).await.unwrap() {
+            assert!(backend.complete(&job, None).await.unwrap());
+        }
+    }
+    assert_eq!(
+        progress(&backend, finished.id).await.workflow.state,
+        WorkflowState::Completed
+    );
+    // A running workflow's finished steps and dependency rows stay.
+    let running = Pipeline::new("running")
+        .step(Report)
+        .step(Report)
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let first = backend.claim("default", "node", 10).await.unwrap();
+    assert!(backend.complete(&first[0], None).await.unwrap());
+    assert_eq!(h.rows().await, (4 + 1, 4 + 2));
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        backend.prune(Duration::from_millis(10), 100).await.unwrap(),
+        4
+    );
+    assert_eq!(
+        h.rows().await,
+        (1, 2),
+        "the finished workflow's rows are gone"
+    );
+    assert!(Workflow::progress(backend.pool(), finished.id, None)
+        .await
+        .unwrap()
+        .is_none());
+    let still = progress(&backend, running.id).await;
+    assert_eq!(still.steps.len(), 2);
+    assert_eq!(still.steps[1].depends_on, ["1"]);
+    h.finish().await;
+}
+
+async fn a_retried_step_waits_again_for_its_upstream<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let workflow = Pipeline::new("abc")
+        .step(Report)
+        .step(Report)
+        .step(Report)
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let steps = progress(&backend, workflow.id).await.steps;
+    let (a, b, c) = (steps[0].job_id, steps[1].job_id, steps[2].job_id);
+    // Step 2, cancelled while step 1 hasn't run, cancels step 3 and fails the workflow.
+    assert!(backend.cancel_job(b, None).await.unwrap());
+    let cancelled = progress(&backend, workflow.id).await;
+    assert_eq!(
+        step_states(&cancelled),
+        named(&[
+            ("1", JobState::Available),
+            ("2", JobState::Cancelled),
+            ("3", JobState::Cancelled)
+        ])
+    );
+    assert_eq!(cancelled.workflow.state, WorkflowState::Failed);
+
+    // Retried, it waits for step 1 again (it isn't made available), as does step 3.
+    assert!(backend.retry_job(b).await.unwrap());
+    let retried = progress(&backend, workflow.id).await;
+    assert_eq!(
+        step_states(&retried),
+        named(&[
+            ("1", JobState::Available),
+            ("2", JobState::Pending),
+            ("3", JobState::Pending)
+        ])
+    );
+    assert_eq!(retried.workflow.state, WorkflowState::Running);
+    // Then each runs only after the one before it, and the workflow completes.
+    for next in [a, b, c] {
+        let claimed = backend.claim("default", "node", 10).await.unwrap();
+        assert_eq!(claimed.iter().map(|j| j.id).collect::<Vec<_>>(), [next]);
+        assert!(backend.complete(&claimed[0], None).await.unwrap());
+    }
+    assert_eq!(
+        progress(&backend, workflow.id).await.workflow.state,
+        WorkflowState::Completed
+    );
+    h.finish().await;
+}
+
+async fn two_resolvers_release_and_finish_what_was_left_behind_once<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let workflow = Pipeline::new("behind")
+        .step(Report)
+        .step(Report)
+        .run(backend.pool())
+        .await
+        .unwrap();
+    let steps = progress(&backend, workflow.id).await.steps;
+    let (first, second) = (steps[0].job_id, steps[1].job_id);
+    // Step 1 completes without releasing step 2.
+    h.complete_behind(first).await;
+    assert_eq!(
+        progress(&backend, workflow.id).await.steps[1].state,
+        JobState::Pending
+    );
+
+    let other = h.backend();
+    let resolvers = [
+        backend.start_resolver(Duration::from_millis(20)),
+        other.start_resolver(Duration::from_millis(20)),
+    ];
+    eventually(
+        "a resolver releases step 2",
+        Duration::from_secs(10),
+        || async { progress(&backend, workflow.id).await.steps[1].state == JobState::Available },
+    )
+    .await;
+    let claimed = backend.claim("default", "node", 10).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, second);
+    // Further sweeps, by either resolver, don't release it again while it runs.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let running = backend.job(second).await.unwrap().unwrap();
+    assert_eq!((running.state, running.attempt), (JobState::Executing, 1));
+    assert!(backend
+        .claim("default", "node", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Step 2 also completes behind the resolvers' back: they complete the workflow.
+    h.complete_behind(second).await;
+    eventually(
+        "a resolver completes the workflow",
+        Duration::from_secs(10),
+        || async {
+            progress(&backend, workflow.id).await.workflow.state == WorkflowState::Completed
+        },
+    )
+    .await;
+    resolvers.iter().for_each(|r| r.abort());
+    h.finish().await;
+}
+
+async fn a_workflow_is_inserted_in_the_callers_transaction<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let mut tx = h.begin(&backend).await;
+    let committed = Pipeline::new("kept")
+        .step(Report)
+        .step(Report)
+        .run(&mut tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let kept = progress(&backend, committed.id).await;
+    assert_eq!(kept.steps.len(), 2);
+    assert_eq!(h.rows().await, (1, 2));
+
+    let mut tx = h.begin(&backend).await;
+    let rolled_back = Dag::new("dropped")
+        .add("a", Report)
+        .add_after("b", Report, ["a"])
+        .run(&mut tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(Workflow::progress(backend.pool(), rolled_back.id, None)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(h.rows().await, (1, 2), "nothing of it is left");
+    h.finish().await;
+}
+
+/// SQLite has no schemas: a workflow given one isn't inserted.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_workflow_in_a_schema_fails_on_sqlite() {
+    deadline(a_workflow_in_a_schema_fails()).await
+}
+
+#[cfg(feature = "sqlite")]
+async fn a_workflow_in_a_schema_fails() {
+    let Some(h) = SqliteHarness::start().await else {
+        return;
+    };
+    let backend = h.backend();
+    let inserted = Pipeline::new("tenant")
+        .schema("tenant")
+        .step(Report)
+        .run(backend.pool())
+        .await;
+    assert!(inserted.is_err(), "{inserted:?}");
+    let read = Workflow::progress(backend.pool(), 1, Some("tenant")).await;
+    assert!(read.is_err(), "{read:?}");
+    h.finish().await;
+}
+
+/// Runs a scenario, failing it as a hang when it takes over a minute.
+async fn deadline(scenario: impl std::future::Future<Output = ()>) {
+    if tokio::time::timeout(Duration::from_secs(60), scenario)
+        .await
+        .is_err()
+    {
+        panic!("hung: the scenario didn't finish within a minute");
+    }
 }
 
 macro_rules! scenarios {
     ($($name:ident),* $(,)?) => {
         mod postgres {
             use super::*;
-            $(#[tokio::test] async fn $name() { super::$name::<PostgresHarness>().await })*
+            $(#[tokio::test] async fn $name() { deadline(super::$name::<PostgresHarness>()).await })*
         }
         #[cfg(feature = "sqlite")]
         mod sqlite {
             use super::*;
-            $(#[tokio::test] async fn $name() { super::$name::<SqliteHarness>().await })*
+            $(#[tokio::test] async fn $name() { deadline(super::$name::<SqliteHarness>()).await })*
         }
     };
 }
@@ -618,8 +1075,38 @@ scenarios!(
     a_job_whose_node_stopped_is_rescued,
     finished_jobs_are_pruned_after_a_while,
     two_engines_insert_each_cron_slot_once,
-    a_stored_cron_put_while_engines_run_inserts_its_slots,
-    a_deleted_stored_cron_inserts_no_more_slots,
-    a_paused_stored_cron_inserts_nothing_until_resumed,
-    a_stored_cron_changes_only_when_put_differently,
+    a_pipeline_runs_its_steps_in_order,
+    a_dag_step_runs_only_after_both_its_upstreams,
+    a_discarded_step_cancels_its_dependents_and_fails_the_workflow,
+    cancelling_a_step_cancels_what_depends_on_it,
+    the_resolver_cancels_what_a_rescued_step_left_behind,
+    a_finished_workflow_is_pruned_with_its_steps,
+    two_engines_run_a_fan_in_once,
+    a_join_is_released_once_when_its_upstreams_complete_together,
+    pruning_a_finished_workflow_removes_its_dependency_rows,
+    a_retried_step_waits_again_for_its_upstream,
+    two_resolvers_release_and_finish_what_was_left_behind_once,
+    a_workflow_is_inserted_in_the_callers_transaction,
 );
+
+/// The point of a plain `Engine`: one type whichever backend it runs on, so a host can choose its
+/// backend at run time and keep engines of both in one place.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn engines_on_either_backend_are_one_type() {
+    // Postgres first: when its tests are switched off, no SQLite file is left behind.
+    let Some(pg) = PostgresHarness::start().await else {
+        return;
+    };
+    let lite = SqliteHarness::start().await.expect("SQLite needs no setup");
+    let engines: Vec<Engine> = vec![engine(pg.backend()), engine(lite.backend())];
+    for engine in &engines {
+        let job = engine.insert(Report).await.unwrap();
+        wait_for(engine, job.id, JobState::Completed).await;
+    }
+    for engine in engines {
+        engine.shutdown(Duration::from_secs(1)).await;
+    }
+    pg.finish().await;
+    lite.finish().await;
+}

@@ -10,8 +10,14 @@
 //! The schema is `schema.sql`, applied by [`Sqlite::migrate`]. Timestamps are integer
 //! microseconds, and arrays and objects are JSON text.
 //!
-//! An engine's own [`Cron`](crate::Cron)s run here as on Postgres, and so do entries kept with
-//! [`Crons::of`](crate::Crons::of) the engine's `Sqlite`.
+//! An engine's own [`Cron`](crate::Cron)s run here as on Postgres, and so do the entries kept
+//! with [`Crons`](crate::Crons) (`crons.rs`).
+//!
+//! [`Pipeline`](crate::workflows::Pipeline)s and [`Dag`](crate::workflows::Dag)s run here too
+//! (`workflows.rs`): a step's end releases or cancels the steps waiting for it, and finishes its
+//! workflow, in the transaction that ends it, and the resolver sweeps up what a job left
+//! behind. [`Saga`](crate::workflows::Saga)s, definition runs and secrets are Postgres-only:
+//! their types take Postgres connections.
 
 use crate::{Backend, ErrorKind, InsertOpts, Inserted, Job, JobState, PausedQueue, Worker};
 use chrono::{DateTime, Utc};
@@ -24,6 +30,7 @@ use tokio::{sync::Notify, task::JoinHandle};
 use tracing::debug;
 
 mod crons;
+mod workflows;
 
 /// The Postgres version this schema matches, kept in `PRAGMA user_version`.
 const SCHEMA_VERSION: i64 = 13;
@@ -192,19 +199,23 @@ impl Sqlite {
             ErrorKind::Error,
             &format!("its row couldn't be read as a job: {why}"),
         )?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.write_tx().await?;
+        let done: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_jobs SET state = 'discarded', discarded_at = ?4, {release}, \
                  errors = json_insert(errors, '$[#]', json(?3)) \
-             WHERE id = ?1 AND state = 'executing' AND claims = ?2",
+             WHERE id = ?1 AND state = 'executing' AND claims = ?2 RETURNING workflow_id",
             release = release("'discarded'"),
         )))
         .bind(id)
         .bind(claims)
         .bind(error)
         .bind(now_us())
-        .execute(&*self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(())
+        if let Some(workflow_id) = done {
+            workflows::after_failed(&mut tx, id, workflow_id).await?;
+        }
+        tx.commit().await
     }
 }
 
@@ -244,7 +255,10 @@ impl Backend for Sqlite {
         if limit <= 0 {
             return Ok(vec![]);
         }
-        // One statement picks and updates, which SQLite runs under its write lock.
+        // One statement picks and updates, which SQLite runs under its write lock. The lock is
+        // taken first, so the claim's time is after any write it waited for (a step's upstream
+        // completing, say).
+        let mut tx = self.write_tx().await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE ishikari_jobs
@@ -271,8 +285,9 @@ impl Backend for Sqlite {
         .bind(limit)
         .bind(node)
         .bind(now_us())
-        .fetch_all(&*self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         let mut claimed = Vec::with_capacity(rows.len());
         for row in &rows {
             match job_from_row(row) {
@@ -294,18 +309,25 @@ impl Backend for Sqlite {
         job: &Job,
         output: Option<&serde_json::Value>,
     ) -> Result<bool, sqlx::Error> {
-        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let output = output.map(json_text).transpose()?;
+        let mut tx = self.write_tx().await?;
+        let done: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_jobs SET state = 'completed', completed_at = ?3, output = ?4, {release} \
-             WHERE id = ?1 AND state = 'executing' AND claims = ?2",
+             WHERE id = ?1 AND state = 'executing' AND claims = ?2 RETURNING workflow_id",
             release = release("'completed'"),
         )))
         .bind(job.id)
         .bind(job.claims)
         .bind(now_us())
-        .bind(output.map(json_text).transpose()?)
-        .execute(&*self.pool)
+        .bind(output)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let Some(workflow_id) = done else {
+            return Ok(false);
+        };
+        workflows::after_completed(&mut tx, job.id, workflow_id).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn error(
@@ -316,7 +338,9 @@ impl Backend for Sqlite {
         retry_at: DateTime<Utc>,
     ) -> Result<bool, sqlx::Error> {
         let last = "attempt >= max_attempts";
-        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let error = error_text(job.attempt, kind, error)?;
+        let mut tx = self.write_tx().await?;
+        let done: Option<(String, Option<i64>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE ishikari_jobs
             SET state = CASE WHEN {last} THEN 'discarded' ELSE 'retryable' END,
@@ -325,6 +349,7 @@ impl Backend for Sqlite {
                 errors = json_insert(errors, '$[#]', json(?3)),
                 scheduled_at = CASE WHEN {last} THEN scheduled_at ELSE ?4 END
             WHERE id = ?1 AND state = 'executing' AND claims = ?2
+            RETURNING state, workflow_id
             "#,
             release = release(&format!(
                 "CASE WHEN {last} THEN 'discarded' ELSE 'retryable' END"
@@ -332,32 +357,45 @@ impl Backend for Sqlite {
         )))
         .bind(job.id)
         .bind(job.claims)
-        .bind(error_text(job.attempt, kind, error)?)
+        .bind(error)
         .bind(us(retry_at))
         .bind(now_us())
-        .execute(&*self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let Some((state, workflow_id)) = done else {
+            return Ok(false);
+        };
+        if state == "discarded" {
+            workflows::after_failed(&mut tx, job.id, workflow_id).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn cancel(&self, job: &Job, reason: Option<&str>) -> Result<bool, sqlx::Error> {
         let reason = reason
             .map(|r| error_text(job.attempt, ErrorKind::Cancelled, r))
             .transpose()?;
-        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.write_tx().await?;
+        let done: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_jobs SET state = 'cancelled', cancelled_at = ?4, {release}, \
                  errors = CASE WHEN ?3 IS NULL THEN errors \
                           ELSE json_insert(errors, '$[#]', json(?3)) END \
-             WHERE id = ?1 AND state = 'executing' AND claims = ?2",
+             WHERE id = ?1 AND state = 'executing' AND claims = ?2 RETURNING workflow_id",
             release = release("'cancelled'"),
         )))
         .bind(job.id)
         .bind(job.claims)
         .bind(reason)
         .bind(now_us())
-        .execute(&*self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let Some(workflow_id) = done else {
+            return Ok(false);
+        };
+        workflows::after_failed(&mut tx, job.id, workflow_id).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn snooze(&self, job: &Job, seconds: u64) -> Result<bool, sqlx::Error> {
@@ -379,19 +417,28 @@ impl Backend for Sqlite {
 
     async fn prune(&self, older_than: Duration, limit: i64) -> Result<usize, sqlx::Error> {
         let cutoff = now_us() - older_than.as_micros().min(i64::MAX as u128) as i64;
-        let done = sqlx::query(
+        // A workflow's jobs stay until it has finished; then its dependency rows go with them,
+        // and it goes with its last job.
+        let mut tx = self.write_tx().await?;
+        let deleted: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "DELETE FROM ishikari_jobs WHERE id IN ( \
-                 SELECT id FROM ishikari_jobs \
-                 WHERE state IN ('completed', 'cancelled', 'discarded') \
-                   AND coalesce(completed_at, cancelled_at, discarded_at, inserted_at) < ?1 \
-                   AND workflow_id IS NULL \
-                 ORDER BY id LIMIT ?2)",
-        )
+                 SELECT j.id FROM ishikari_jobs j \
+                 WHERE j.state IN ('completed', 'cancelled', 'discarded') \
+                   AND coalesce(j.completed_at, j.cancelled_at, j.discarded_at, j.inserted_at) < ?1 \
+                   AND {prunable} \
+                 ORDER BY j.id LIMIT ?2) \
+             RETURNING id",
+            prunable = workflows::prunable("j"),
+        )))
         .bind(cutoff)
         .bind(limit)
-        .execute(&*self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        Ok(done.rows_affected() as usize)
+        if !deleted.is_empty() {
+            workflows::after_pruned(&mut tx, &json_text(&deleted)?).await?;
+        }
+        tx.commit().await?;
+        Ok(deleted.len())
     }
 
     async fn stage(&self, limit: i32) -> Result<usize, sqlx::Error> {
@@ -410,19 +457,31 @@ impl Backend for Sqlite {
     }
 
     async fn retry_job(&self, id: i64) -> Result<bool, sqlx::Error> {
-        let done = sqlx::query(
-            "UPDATE ishikari_jobs SET state = 'available', \
+        // A workflow step whose upstreams haven't all completed waits for them again.
+        let mut tx = self.write_tx().await?;
+        let found: Option<Option<i64>> = sqlx::query_scalar(
+            "UPDATE ishikari_jobs \
+             SET state = CASE WHEN EXISTS (SELECT 1 FROM ishikari_job_dependencies d \
+                                           WHERE d.job_id = ishikari_jobs.id \
+                                             AND d.state <> 'satisfied') \
+                              THEN 'pending' ELSE 'available' END, \
                  attempt = CASE state WHEN 'executing' THEN attempt - 1 \
                                       WHEN 'scheduled' THEN attempt ELSE 0 END, \
                  scheduled_at = ?2, discarded_at = NULL, cancelled_at = NULL \
              WHERE id = ?1 \
-               AND state IN ('discarded', 'cancelled', 'retryable', 'executing', 'scheduled')",
+               AND state IN ('discarded', 'cancelled', 'retryable', 'executing', 'scheduled') \
+             RETURNING workflow_id",
         )
         .bind(id)
         .bind(now_us())
-        .execute(&*self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let Some(workflow_id) = found else {
+            return Ok(false);
+        };
+        workflows::after_retried(&mut tx, id, workflow_id).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn job(&self, id: i64) -> Result<Option<Job>, sqlx::Error> {
@@ -448,22 +507,29 @@ impl Backend for Sqlite {
     async fn cancel_job(&self, id: i64, reason: Option<&str>) -> Result<bool, sqlx::Error> {
         let at = json_text(&Utc::now())?;
         let reason = reason.map(|r| r.replace('\0', ""));
-        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.write_tx().await?;
+        let done: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_jobs SET state = 'cancelled', cancelled_at = ?2, {release}, \
                  errors = CASE WHEN ?3 IS NULL THEN errors ELSE json_insert(errors, '$[#]', \
                      json_object('attempt', attempt, 'at', json(?4), 'kind', 'cancelled', \
                                  'error', ?3)) END \
              WHERE id = ?1 \
-               AND state IN ('pending', 'available', 'scheduled', 'retryable', 'executing')",
+               AND state IN ('pending', 'available', 'scheduled', 'retryable', 'executing') \
+             RETURNING workflow_id",
             release = release("'cancelled'"),
         )))
         .bind(id)
         .bind(now_us())
         .bind(reason)
         .bind(at)
-        .execute(&*self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let Some(workflow_id) = done else {
+            return Ok(false);
+        };
+        workflows::after_failed(&mut tx, id, workflow_id).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn pause_queue(&self, queue: &str) -> Result<bool, sqlx::Error> {
@@ -643,9 +709,17 @@ impl Backend for Sqlite {
         }
     }
 
-    fn start_resolver(&self, _every: Duration) -> JoinHandle<()> {
-        // Workflows and sagas aren't on this backend yet, so nothing is left behind to resolve.
-        tokio::spawn(std::future::pending())
+    fn start_resolver(&self, every: Duration) -> JoinHandle<()> {
+        let sqlite = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(every);
+            loop {
+                interval.tick().await;
+                if let Err(e) = sqlite.resolve_once().await {
+                    tracing::error!(error = %e, "dependency resolution failed");
+                }
+            }
+        })
     }
 
     async fn run_crons(

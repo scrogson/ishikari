@@ -5,6 +5,8 @@ pub(crate) use postgres::error_record;
 pub(crate) use postgres::qualified;
 pub use postgres::{ErrorKind, PausedQueue, Postgres};
 
+use crate::backend::Storage;
+use crate::insert::Row;
 use crate::queue::{extract_panic_message, QueueBuilder, QueueStop, RESTART_AFTER};
 use crate::{Backend, Cron, InsertOpts, Inserted, Job, Stager, State, Worker};
 use futures::future::BoxFuture;
@@ -260,8 +262,8 @@ impl EngineBuilder {
     /// Each of its background tasks (the queues, heartbeat, stager, rescuer, resolver, cron,
     /// pruner and listener) is restarted if it panics, after a backoff, and the panic is logged
     /// at error.
-    pub fn start<B: Backend>(self, storage: B) -> Engine<B> {
-        let storage = Arc::new(match self.schema {
+    pub fn start<B: Backend>(self, storage: B) -> Engine {
+        let storage: Arc<dyn Storage> = Arc::new(match self.schema {
             Some(schema) => storage.with_schema(schema),
             None => storage,
         });
@@ -314,7 +316,7 @@ impl EngineBuilder {
         let stager_limit = self.stager_limit.unwrap_or(100);
         let s = storage.clone();
         tasks.push(spawn_supervised("stager", move || {
-            spawned(Stager::new(s.clone(), stager_interval, stager_limit).start())
+            spawned(Stager::on(s.clone(), stager_interval, stager_limit).start())
         }));
 
         let wakes: HashMap<String, Arc<Notify>> = self
@@ -371,10 +373,10 @@ impl EngineBuilder {
 /// jobs are aborted and given back to their queues (with the attempt refunded) while the runtime
 /// lasts, its background tasks are aborted and its node's row is left for the rescuer.
 #[must_use = "an engine stops when it is dropped"]
-pub struct Engine<B: Backend = Postgres> {
+pub struct Engine {
     name: EngineName,
     node: Arc<str>,
-    storage: Arc<B>,
+    storage: Arc<dyn Storage>,
     /// The background tasks, each supervised.
     tasks: Vec<JoinHandle<()>>,
     queues: Vec<JoinHandle<QueueStop>>,
@@ -423,9 +425,7 @@ impl Engine {
     pub fn postgres() -> EngineBuilder {
         Self::builder("default")
     }
-}
 
-impl<B: Backend> Engine<B> {
     /// The engine's name.
     pub fn name(&self) -> &EngineName {
         &self.name
@@ -504,46 +504,41 @@ impl<B: Backend> Engine<B> {
         &self.node
     }
 
-    /// The engine's storage.
-    pub fn storage(&self) -> &B {
-        &self.storage
+    /// The queues that are paused, on this engine's storage.
+    pub async fn paused_queues(&self) -> Result<Vec<PausedQueue>, sqlx::Error> {
+        self.storage.paused_queues().await
     }
 
-    /// Insert a job into this engine's schema.
-    pub fn insert<J>(&self, job: J) -> BoxFuture<'_, Result<Job, sqlx::Error>>
+    /// Insert a job on this engine's storage (its schema, on Postgres).
+    ///
+    /// To insert a job in your own transaction, so it exists only if the transaction commits,
+    /// use [`insert`](crate::insert) or [`insert_with`](crate::insert_with) with the
+    /// transaction: those insert into the transaction's database.
+    pub fn insert<J>(&self, job: J) -> BoxFuture<'static, Result<Job, sqlx::Error>>
     where
         J: Debug + Serialize + Worker + Send + Sync + 'static,
     {
-        self.insert_tx(job, self.storage.pool())
-    }
-
-    /// Insert a job into this engine's schema on the given connection, for example inside the
-    /// caller's transaction (`&mut *tx`).
-    pub fn insert_tx<'c, J, A>(&self, job: J, conn: A) -> BoxFuture<'c, Result<Job, sqlx::Error>>
-    where
-        J: Debug + Serialize + Worker + Send + Sync + 'static,
-        A: sqlx::Acquire<'c, Database = B::Db> + Send + 'c,
-    {
-        let inserted = self.insert_with(job, InsertOpts::new(), conn);
+        let inserted = self.insert_with(job, InsertOpts::new());
         Box::pin(async move { inserted.await.map(Inserted::into_job) })
     }
 
-    /// Insert a job with options into this engine's schema (unless the options name another).
-    pub fn insert_with<'c, J, A>(
+    /// Insert a job with options on this engine's storage (its schema, unless the options name
+    /// another).
+    pub fn insert_with<J>(
         &self,
         job: J,
         opts: InsertOpts,
-        conn: A,
-    ) -> BoxFuture<'c, Result<Inserted, sqlx::Error>>
+    ) -> BoxFuture<'static, Result<Inserted, sqlx::Error>>
     where
         J: Debug + Serialize + Worker + Send + Sync + 'static,
-        A: sqlx::Acquire<'c, Database = B::Db> + Send + 'c,
     {
-        B::insert_with(job, opts.schema_or(self.storage.schema()), conn)
+        // The future owns its storage, so it needn't borrow the engine.
+        let (row, storage) = (Row::new(&job, &opts), self.storage.clone());
+        Box::pin(async move { storage.insert_row(row?, opts.schema).await })
     }
 }
 
-impl<B: Backend> Drop for Engine<B> {
+impl Drop for Engine {
     /// Stop without waiting; see [`Engine`]. After [`shutdown`](Engine::shutdown) there is
     /// nothing left to stop.
     fn drop(&mut self) {
@@ -628,8 +623,8 @@ pub(crate) fn default_node_name(engine: &str) -> String {
 }
 
 /// Keep this node's row fresh so its running jobs aren't taken for lost.
-pub(crate) async fn heartbeat<B: Backend>(
-    storage: Arc<B>,
+pub(crate) async fn heartbeat(
+    storage: Arc<dyn Storage>,
     node: Arc<str>,
     queues: Vec<String>,
     every: Duration,
@@ -709,8 +704,8 @@ fn queue_of(payload: &str) -> Option<String> {
 }
 
 /// Give back jobs whose node stopped heartbeating.
-async fn rescuer<B: Backend>(
-    storage: Arc<B>,
+async fn rescuer(
+    storage: Arc<dyn Storage>,
     every: Duration,
     node_timeout: Duration,
     unowned_after: Duration,
@@ -750,7 +745,7 @@ pub(crate) async fn cron_task<S: crate::cron::CronStore>(
 }
 
 /// Delete old finished jobs, 1,000 at a time, until none are left, then wait for the next tick.
-async fn pruner<B: Backend>(storage: Arc<B>, after: Duration, every: Duration) {
+async fn pruner(storage: Arc<dyn Storage>, after: Duration, every: Duration) {
     let mut interval = tokio::time::interval(every);
     loop {
         interval.tick().await;

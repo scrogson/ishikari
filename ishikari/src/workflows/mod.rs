@@ -51,10 +51,12 @@ pub mod error;
 mod pipeline;
 mod saga;
 mod step;
+pub(crate) mod store;
 mod workflow;
 
 pub use dag::Dag;
 pub use error::{Error, Result};
 pub use pipeline::Pipeline;
 pub use saga::{Saga, SagaStepBuilder};
+pub use store::WorkflowDatabase;
 pub use workflow::{StepProgress, Workflow, WorkflowProgress, WorkflowState};
