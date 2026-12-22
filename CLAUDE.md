@@ -93,8 +93,8 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   whichever backend it starts. Database generics are only on what takes the caller's transaction
   (`insert*`, workflow `run`); `Engine::insert`/`insert_with` insert on its own pool.
 - **`sqlite.rs`, `sqlite/schema.sql`** (feature `sqlite`): the second backend, for one host. Timestamps
-  are integer microseconds, arrays and objects JSON text, `PRAGMA user_version` is the Postgres
-  version the schema matches; waking queues watches `PRAGMA data_version`. The core job
+  are integer microseconds, arrays and objects JSON text, `ishikari_schema` keeps the Postgres
+  version the schema matches (`PRAGMA user_version` is the host's); waking queues watches `PRAGMA data_version`. The core job
   statements, the engine's own crons (`cron::CronStore`) and `Crons` entries (`sqlite/crons.rs`;
   each slot checked and inserted in one `BEGIN IMMEDIATE` transaction).
   `sqlite/workflows.rs`: pipelines and DAGs (a step's end releases, cancels or revives the

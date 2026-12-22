@@ -36,7 +36,8 @@ mod crons;
 mod sagas;
 mod workflows;
 
-/// The Postgres version this schema matches, kept in `PRAGMA user_version`.
+/// The Postgres version this schema matches, kept in `ishikari_schema` (not `PRAGMA
+/// user_version`, which is the host's, for its own tables in the same file).
 const SCHEMA_VERSION: i64 = 13;
 
 /// How long [`Sqlite::connect`]'s connections wait for another's write lock.
@@ -114,16 +115,13 @@ impl Sqlite {
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
         // Up to date: done, without the write lock, which processes running jobs on the file
         // would make it wait for.
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&*self.pool)
-            .await?;
-        if version == SCHEMA_VERSION {
+        let mut conn = self.pool.acquire().await?;
+        if installed_version(&mut conn).await? == SCHEMA_VERSION {
             return Ok(());
         }
+        drop(conn);
         let mut tx = self.write_tx().await?;
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&mut *tx)
-            .await?;
+        let version = installed_version(&mut tx).await?;
         if version > SCHEMA_VERSION {
             return Err(sqlx::Error::Configuration(
                 format!(
@@ -136,9 +134,11 @@ impl Sqlite {
         sqlx::raw_sql(include_str!("sqlite/schema.sql"))
             .execute(&mut *tx)
             .await?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "PRAGMA user_version = {SCHEMA_VERSION}"
-        )))
+        sqlx::query(
+            "INSERT INTO ishikari_schema (id, version) VALUES (1, ?1) \
+             ON CONFLICT (id) DO UPDATE SET version = excluded.version",
+        )
+        .bind(SCHEMA_VERSION)
         .execute(&mut *tx)
         .await?;
         tx.commit().await
@@ -164,6 +164,21 @@ impl Sqlite {
         .fetch_one(&*self.pool)
         .await
     }
+}
+
+/// The version of ishikari's schema in the database: 0 before [`Sqlite::migrate`].
+async fn installed_version(conn: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
+    let kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ishikari_schema')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !kept {
+        return Ok(0);
+    }
+    sqlx::query_scalar("SELECT coalesce(max(version), 0) FROM ishikari_schema")
+        .fetch_one(&mut *conn)
+        .await
 }
 
 fn us(at: DateTime<Utc>) -> i64 {

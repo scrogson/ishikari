@@ -1,10 +1,17 @@
 -- Ishikari's SQLite schema, the counterpart of Postgres's v01..v13.
 --
--- Versioned by the Postgres version it matches (`PRAGMA user_version`), which `Sqlite::migrate`
--- refuses to lower. Until the backend is released this one file grows with it; once released, it
--- is version 13's, never edited in a way that changes what it creates, and a later version adds
--- statements `migrate` runs on a file below it. Timestamps are integer microseconds
--- since the Unix epoch, so they compare as numbers; arrays and objects are JSON text.
+-- Versioned by the Postgres version it matches, kept in `ishikari_schema` (`PRAGMA user_version`
+-- is the host's), which `Sqlite::migrate` refuses to lower. Until the backend is released this one
+-- file grows with it; once released, it is version 13's, never edited in a way that changes what
+-- it creates, and a later version adds statements `migrate` runs on a file below it.
+--
+-- Timestamps are integer microseconds since the Unix epoch, so they compare as numbers; arrays and
+-- objects are JSON text.
+
+CREATE TABLE IF NOT EXISTS ishikari_schema (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    version INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS ishikari_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
