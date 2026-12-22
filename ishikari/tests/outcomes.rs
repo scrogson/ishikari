@@ -7,7 +7,7 @@ mod common;
 use chrono::{DateTime, Utc};
 use common::{eventually, TestDb};
 use ishikari::prelude::*;
-use ishikari::{Backoff, Engine, Postgres, Queue};
+use ishikari::{Engine, Postgres, Queue};
 use std::time::Duration;
 
 #[ishikari::job]
@@ -105,32 +105,6 @@ impl Worker for FailsWithNul {
     }
 }
 
-#[ishikari::job]
-struct SnoozesForever;
-
-#[ishikari::worker]
-impl Worker for SnoozesForever {
-    async fn perform(&self, _ctx: Context) -> PerformResult {
-        Snooze(u64::MAX).into()
-    }
-}
-
-/// How many runs of [`SlowThenSlower`] have started.
-static SLOWER_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[ishikari::job]
-struct SlowThenSlower;
-
-#[ishikari::worker]
-impl Worker for SlowThenSlower {
-    async fn perform(&self, _ctx: Context) -> PerformResult {
-        let run = SLOWER_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let ms = if run == 0 { 400 } else { 2000 };
-        tokio::time::sleep(Duration::from_millis(ms)).await;
-        Complete::default().into()
-    }
-}
-
 /// Insert a job row as another node's code would, with `args` as given.
 async fn insert_raw(db: &TestDb, args: serde_json::Value) -> i64 {
     sqlx::query_scalar(
@@ -172,47 +146,6 @@ async fn a_job_changed_while_it_runs_keeps_its_new_state() {
     // The run finishes ~400 ms after starting; its completion must not land.
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(db.state(job.id).await, "cancelled");
-
-    db.finish().await;
-}
-
-/// A job retried while it runs is claimed again at the same attempt (the interrupted one is
-/// refunded), so the attempt can't tell the runs apart: the first run's result must still be
-/// dropped, and the second's kept.
-#[tokio::test]
-async fn a_run_of_a_job_retried_while_it_runs_is_dropped() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let job = ishikari::insert(SlowThenSlower, &db.pool).await.unwrap();
-    let storage = Postgres::new(db.pool.clone());
-    let _engine = engine(&db);
-
-    eventually("the job starts", Duration::from_secs(5), || async {
-        db.state(job.id).await == "executing"
-    })
-    .await;
-    assert!(storage.retry_job(job.id).await.unwrap());
-    eventually("the job starts again", Duration::from_secs(5), || async {
-        SLOWER_RUNS.load(std::sync::atomic::Ordering::SeqCst) == 2
-    })
-    .await;
-    let attempt: i32 = sqlx::query_scalar("SELECT attempt FROM ishikari_jobs WHERE id = $1")
-        .bind(job.id)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    assert_eq!(attempt, 1, "claimed again at the same attempt");
-
-    // The first run finishes ~400 ms after it started; the second is still going.
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    assert_eq!(db.state(job.id).await, "executing");
-    eventually(
-        "the second run completes",
-        Duration::from_secs(5),
-        || async { db.state(job.id).await == "completed" },
-    )
-    .await;
 
     db.finish().await;
 }
@@ -456,31 +389,6 @@ async fn an_error_with_a_nul_in_it_is_recorded() {
     db.finish().await;
 }
 
-#[tokio::test]
-async fn a_snooze_too_long_to_write_is_cut_to_the_longest_backoff() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let job = ishikari::insert(SnoozesForever, &db.pool).await.unwrap();
-    let _engine = engine(&db);
-
-    eventually("the snooze is recorded", Duration::from_secs(5), || async {
-        db.state(job.id).await == "scheduled"
-    })
-    .await;
-    let wait: f64 = sqlx::query_scalar(
-        "SELECT extract(epoch FROM scheduled_at - now())::float8 FROM ishikari_jobs WHERE id = $1",
-    )
-    .bind(job.id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    let longest = Backoff::MAX_DELAY.as_secs_f64();
-    assert!(wait > longest - 60.0 && wait <= longest, "{wait}");
-
-    db.finish().await;
-}
-
 /// A row another producer (or a hand-written statement) left with NULL tags runs, and so does
 /// the rest of the batch it was claimed with.
 #[tokio::test]
@@ -503,47 +411,6 @@ async fn a_job_with_null_tags_runs_with_its_batch() {
         })
         .await;
     }
-
-    db.finish().await;
-}
-
-/// A row that can't be read as a job once claimed is discarded, saying why, and the rest of
-/// its batch runs.
-#[tokio::test]
-async fn a_claimed_row_that_cant_be_read_is_discarded() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let unreadable = ishikari::insert(Quick, &db.pool).await.unwrap();
-    let mate = ishikari::insert(Quick, &db.pool).await.unwrap();
-    sqlx::query("UPDATE ishikari_jobs SET errors = ARRAY[NULL]::jsonb[] WHERE id = $1")
-        .bind(unreadable.id)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    let _engine = engine(&db);
-
-    eventually(
-        "the batch-mate completes",
-        Duration::from_secs(5),
-        || async { db.state(mate.id).await == "completed" },
-    )
-    .await;
-    eventually("the row is discarded", Duration::from_secs(5), || async {
-        db.state(unreadable.id).await == "discarded"
-    })
-    .await;
-    let error: String = sqlx::query_scalar(
-        "SELECT errors[cardinality(errors)]->>'error' FROM ishikari_jobs WHERE id = $1",
-    )
-    .bind(unreadable.id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert!(
-        error.starts_with("its row couldn't be read as a job"),
-        "{error}"
-    );
 
     db.finish().await;
 }

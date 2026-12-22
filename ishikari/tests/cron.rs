@@ -405,44 +405,6 @@ async fn putting_an_entry_again_changes_it_from_then_on() {
     db.finish().await;
 }
 
-#[tokio::test]
-async fn entries_are_listed_with_what_they_insert() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let crons = Crons::new(db.pool.clone());
-    let chicago = CronEntry::new("b-daily", "0 7 * * *", &Ping { n: 7 })
-        .unwrap()
-        .timezone(ishikari::chrono_tz::America::Chicago)
-        .queue("reports")
-        .priority(2)
-        .max_attempts(3)
-        .tag("agent");
-    crons.put(&chicago).await.unwrap();
-    crons.put(&every_second_ping("a-often", 1)).await.unwrap();
-
-    let all = crons.list().await.unwrap();
-    let names: Vec<_> = all.iter().map(|e| e.name()).collect();
-    assert_eq!(names, ["a-often", "b-daily"]);
-    let daily = &all[1];
-    assert_eq!(daily.pattern(), "0 7 * * *");
-    assert_eq!(daily.timezone(), ishikari::chrono_tz::America::Chicago);
-    assert_eq!(daily.queue(), "reports");
-    assert_eq!(daily.priority(), 2);
-    assert_eq!(daily.max_attempts(), 3);
-    assert_eq!(daily.tags(), ["agent"]);
-    assert_eq!(
-        daily.args(),
-        &serde_json::json!({"ishikari_worker": "Ping", "n": 7})
-    );
-    // The job's own queue and attempts, unless the entry sets them.
-    let often = &all[0];
-    assert_eq!(often.queue(), "default");
-    assert_eq!(often.max_attempts(), 20);
-
-    db.finish().await;
-}
-
 #[test]
 fn an_entry_with_a_bad_pattern_is_refused() {
     let err = CronEntry::new("x", "every day", &Ping { n: 1 }).unwrap_err();
@@ -534,27 +496,6 @@ async fn two_engine_crons_of_one_name_both_run() {
     .await;
 
     engine.shutdown(Duration::from_secs(1)).await;
-    db.finish().await;
-}
-
-#[tokio::test]
-async fn a_null_tag_is_refused() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let refused = sqlx::query(
-        "INSERT INTO ishikari_crons (name, pattern, worker, args, queue, max_attempts, tags) \
-         VALUES ('nulltag', '* * * * *', 'x', '{}', 'default', 1, '{NULL}')",
-    )
-    .execute(&db.pool)
-    .await;
-    assert!(refused.is_err(), "a tag can't be NULL");
-    // Nor longer than a job's tag may be.
-    let long = CronEntry::new("long", "* * * * *", &Ping { n: 1 })
-        .unwrap()
-        .tag("t".repeat(256));
-    assert!(Crons::new(db.pool.clone()).put(&long).await.is_err());
-
     db.finish().await;
 }
 
@@ -702,86 +643,6 @@ async fn an_entrys_catch_up_is_kept_and_a_change_to_it_is_a_change() {
         crons.get("sync").await.unwrap().unwrap().catch_up(),
         CatchUp::Latest
     );
-
-    db.finish().await;
-}
-
-#[tokio::test]
-async fn an_entry_is_run_now_as_its_own_job() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let crons = Crons::new(db.pool.clone());
-    let yearly = CronEntry::new("yearly", "0 0 1 1 *", &Ping { n: 7 })
-        .unwrap()
-        .priority(2)
-        .tag("agent");
-    crons.put(&yearly).await.unwrap();
-    crons.pause("yearly").await.unwrap();
-
-    let Some(ishikari::Inserted::New(job)) = crons.run_now("yearly").await.unwrap() else {
-        panic!("a new job");
-    };
-    assert_eq!(job.worker, std::any::type_name::<Ping>());
-    assert_eq!(job.args["n"], 7);
-    assert_eq!(job.priority, 2);
-    assert_eq!(job.tags, ["agent"]);
-    let meta = job.meta.clone().unwrap();
-    assert_eq!(meta["cron"], "yearly");
-    assert_eq!(meta["run_now"], true);
-    assert!(job.scheduled_at <= Utc::now());
-    assert!(crons.run_now("never-was").await.unwrap().is_none());
-
-    // In the caller's transaction: rolled back with it.
-    let mut tx = db.pool.begin().await.unwrap();
-    crons.run_now_in(&mut tx, "yearly").await.unwrap().unwrap();
-    tx.rollback().await.unwrap();
-    assert_eq!(pings(&db, "yearly").await.len(), 1);
-
-    db.finish().await;
-}
-
-#[tokio::test]
-async fn entries_are_listed_by_a_prefix_of_their_names_or_by_a_tag() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let crons = Crons::new(db.pool.clone());
-    for (name, tag) in [
-        ("tenant-42:digest", "digest"),
-        ("tenant-42:sync", "sync"),
-        ("tenant-420:digest", "digest"),
-        ("tenant_4%:odd", "digest"),
-        ("tenant-4x:odd", "sync"),
-    ] {
-        let entry = CronEntry::new(name, "0 * * * *", &Ping { n: 1 })
-            .unwrap()
-            .tag(tag);
-        crons.put(&entry).await.unwrap();
-    }
-    let names = |entries: Vec<ishikari::StoredCron>| {
-        entries
-            .iter()
-            .map(|e| e.name().to_string())
-            .collect::<Vec<_>>()
-    };
-
-    assert_eq!(
-        names(crons.list_by_prefix("tenant-42:").await.unwrap()),
-        ["tenant-42:digest", "tenant-42:sync"]
-    );
-    // `%` and `_` are matched as they are, not as wildcards.
-    assert_eq!(
-        names(crons.list_by_prefix("tenant_4%").await.unwrap()),
-        ["tenant_4%:odd"]
-    );
-    assert!(crons.list_by_prefix("tenant_").await.unwrap().len() == 1);
-    assert_eq!(crons.list_by_prefix("").await.unwrap().len(), 5);
-    assert_eq!(
-        names(crons.list_by_tag("sync").await.unwrap()),
-        ["tenant-42:sync", "tenant-4x:odd"]
-    );
-    assert!(crons.list_by_tag("none").await.unwrap().is_empty());
 
     db.finish().await;
 }

@@ -261,10 +261,14 @@ impl Sqlite {
             ErrorKind::Error,
             &format!("its row couldn't be read as a job: {why}"),
         )?;
+        // The errors themselves may be what can't be read: then the record starts them over.
         let mut tx = self.write_tx().await?;
         let done: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "UPDATE ishikari_jobs SET state = 'discarded', discarded_at = ?4, {release}, \
-                 errors = json_insert(errors, '$[#]', json(?3)) \
+                 errors = json_insert(CASE WHEN json_valid(errors) \
+                                           THEN CASE json_type(errors) WHEN 'array' \
+                                                THEN errors ELSE '[]' END \
+                                           ELSE '[]' END, '$[#]', json(?3)) \
              WHERE id = ?1 AND state = 'executing' AND claims = ?2 RETURNING workflow_id",
             release = release("'discarded'"),
         )))
@@ -737,7 +741,6 @@ impl Backend for Sqlite {
                 }
             };
             delay = Duration::from_millis(100);
-            wake_all(&wakes);
             let mut seen = None;
             loop {
                 match sqlx::query_scalar::<_, i64>("PRAGMA data_version")
@@ -745,7 +748,9 @@ impl Backend for Sqlite {
                     .await
                 {
                     Ok(version) => {
-                        if seen.is_some_and(|seen| seen != version) {
+                        // Woken on the first read too, for what was written while nothing
+                        // watched: only after it, so a write between can't go unseen.
+                        if seen.is_none_or(|seen| seen != version) {
                             wake_all(&wakes);
                         }
                         seen = Some(version);
