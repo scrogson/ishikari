@@ -125,3 +125,21 @@ CREATE TABLE IF NOT EXISTS ishikari_crons (
     inserted_at INTEGER NOT NULL CHECK (typeof(inserted_at) = 'integer'),
     updated_at INTEGER NOT NULL CHECK (typeof(updated_at) = 'integer')
 );
+
+-- No tag is NULL or over 255 characters, as on Postgres (`VARCHAR(255)[]`, no NULL in it). A
+-- CHECK can't read the array (`json_each` is a subquery), so triggers refuse the row.
+CREATE TRIGGER IF NOT EXISTS ishikari_crons_tags_insert
+BEFORE INSERT ON ishikari_crons
+WHEN EXISTS (SELECT 1 FROM json_each(NEW.tags)
+             WHERE type = 'null' OR (type = 'text' AND length(value) > 255))
+BEGIN
+    SELECT RAISE(ABORT, 'ishikari_crons: a tag is NULL or over 255 characters');
+END;
+
+CREATE TRIGGER IF NOT EXISTS ishikari_crons_tags_update
+BEFORE UPDATE OF tags ON ishikari_crons
+WHEN EXISTS (SELECT 1 FROM json_each(NEW.tags)
+             WHERE type = 'null' OR (type = 'text' AND length(value) > 255))
+BEGIN
+    SELECT RAISE(ABORT, 'ishikari_crons: a tag is NULL or over 255 characters');
+END;

@@ -46,6 +46,25 @@ trait Harness: Sized {
 
     /// Set `fixed` in job `id`'s meta (see `FailsUntilFixed`).
     async fn fix(&self, id: i64);
+
+    /// Wait until an engine on this store watches for jobs becoming available, so a job that
+    /// runs afterwards, before its queue's next poll, was woken by the watch.
+    async fn listening(&self);
+
+    /// Break job `id`'s errors so its row can't be read as a job.
+    async fn break_errors(&self, id: i64);
+
+    /// Job `id`'s state and its last error's message, read without decoding the row as a job.
+    async fn raw_state(&self, id: i64) -> (String, Option<String>);
+
+    /// The nodes recorded, each with the queues it runs.
+    async fn nodes(&self) -> Vec<(String, Vec<String>)>;
+
+    /// Insert a cron entry with a NULL tag, as a hand-written statement might.
+    async fn put_cron_with_a_null_tag(&self) -> Result<(), sqlx::Error>;
+
+    /// Give the cron entry `name` a NULL tag, as a hand-written statement might.
+    async fn give_cron_a_null_tag(&self, name: &str) -> Result<(), sqlx::Error>;
 }
 
 struct PostgresHarness(TestDb);
@@ -116,6 +135,64 @@ impl Harness for PostgresHarness {
             .execute(&self.0.pool)
             .await
             .unwrap();
+    }
+
+    async fn listening(&self) {
+        eventually("the engine listens", Duration::from_secs(5), || async {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE query LIKE 'LISTEN %' AND position($1 in query) > 0)",
+            )
+            .bind(format!("{}.ishikari_insert", self.0.schema))
+            .fetch_one(&self.0.pool)
+            .await
+            .unwrap()
+        })
+        .await;
+    }
+
+    async fn break_errors(&self, id: i64) {
+        sqlx::query("UPDATE ishikari_jobs SET errors = ARRAY[NULL]::jsonb[] WHERE id = $1")
+            .bind(id)
+            .execute(&self.0.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn raw_state(&self, id: i64) -> (String, Option<String>) {
+        sqlx::query_as(
+            "SELECT state::text, errors[cardinality(errors)]->>'error' \
+             FROM ishikari_jobs WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&self.0.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn nodes(&self) -> Vec<(String, Vec<String>)> {
+        sqlx::query_as("SELECT name, queues FROM ishikari_nodes ORDER BY name")
+            .fetch_all(&self.0.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn put_cron_with_a_null_tag(&self) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO ishikari_crons (name, pattern, worker, args, queue, max_attempts, tags) \
+             VALUES ('nulltag', '* * * * *', 'x', '{}', 'default', 1, '{NULL}')",
+        )
+        .execute(&self.0.pool)
+        .await
+        .map(drop)
+    }
+
+    async fn give_cron_a_null_tag(&self, name: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE ishikari_crons SET tags = '{NULL}' WHERE name = $1")
+            .bind(name)
+            .execute(&self.0.pool)
+            .await
+            .map(drop)
     }
 }
 
@@ -209,6 +286,64 @@ impl Harness for SqliteHarness {
         .execute(self.backend().pool())
         .await
         .unwrap();
+    }
+
+    async fn listening(&self) {
+        // Nothing in the database shows the watch (`PRAGMA data_version`, polled every 50ms on
+        // a connection of its own): give it time to start. Too short a wait can't fail a
+        // scenario, as the watch wakes every queue when it starts; it only lets a job run that
+        // way rather than by a wake on its write.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    async fn break_errors(&self, id: i64) {
+        sqlx::query("UPDATE ishikari_jobs SET errors = 'not json' WHERE id = ?1")
+            .bind(id)
+            .execute(self.backend().pool())
+            .await
+            .unwrap();
+    }
+
+    async fn raw_state(&self, id: i64) -> (String, Option<String>) {
+        sqlx::query_as(
+            "SELECT state, CASE WHEN json_valid(errors) \
+                                THEN json_extract(errors, '$[#-1].error') END \
+             FROM ishikari_jobs WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_one(self.backend().pool())
+        .await
+        .unwrap()
+    }
+
+    async fn nodes(&self) -> Vec<(String, Vec<String>)> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT name, queues FROM ishikari_nodes ORDER BY name")
+                .fetch_all(self.backend().pool())
+                .await
+                .unwrap();
+        rows.into_iter()
+            .map(|(name, queues)| (name, serde_json::from_str(&queues).unwrap()))
+            .collect()
+    }
+
+    async fn put_cron_with_a_null_tag(&self) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO ishikari_crons \
+                 (name, pattern, worker, args, queue, max_attempts, tags, inserted_at, updated_at) \
+             VALUES ('nulltag', '* * * * *', 'x', '{}', 'default', 1, '[null]', 0, 0)",
+        )
+        .execute(self.backend().pool())
+        .await
+        .map(drop)
+    }
+
+    async fn give_cron_a_null_tag(&self, name: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE ishikari_crons SET tags = '[null]' WHERE name = ?1")
+            .bind(name)
+            .execute(self.backend().pool())
+            .await
+            .map(drop)
     }
 }
 
@@ -1450,6 +1585,25 @@ scenarios!(
     no_retry_runs_a_saga_forward_once_its_rollback_has_begun,
     a_rolled_back_saga_is_pruned_with_its_steps,
     a_saga_is_inserted_in_the_callers_transaction,
+    a_stale_claims_outcome_is_dropped_once_its_job_is_claimed_again,
+    a_run_of_a_job_retried_while_it_runs_is_dropped,
+    an_inserted_job_runs_without_waiting_for_the_poll,
+    a_staged_job_runs_without_waiting_for_the_poll,
+    resuming_wakes_a_listening_queue_before_its_next_poll,
+    a_claimed_row_that_cant_be_read_is_discarded,
+    a_paused_queues_jobs_stay_available_while_other_queues_run,
+    a_pause_holds_on_every_node_and_across_restarts,
+    cancelling_a_running_job_tells_its_worker,
+    a_snooze_too_long_to_write_is_cut_to_the_longest_backoff,
+    an_entry_is_run_now_as_its_own_job,
+    entries_are_listed_by_a_prefix_of_their_names_or_by_a_tag,
+    entries_are_listed_with_what_they_insert,
+    a_null_or_too_long_cron_tag_is_refused,
+    once_per_period_holds_after_completion,
+    a_unique_job_is_inserted_once_while_it_is_incomplete,
+    options_are_stored_and_a_scheduled_job_waits,
+    a_long_job_on_a_standalone_queue_is_not_rescued,
+    shutdown_waits_for_running_jobs,
 );
 
 /// The point of a plain `Engine`: one type whichever backend it runs on, so a host can choose its
@@ -2481,5 +2635,755 @@ async fn pruned_saga_steps_go_without_foreign_keys() {
         .is_none());
     assert_eq!(saga_rows().await, 0, "its saga steps went with it");
     backend.pool().close().await;
+    h.finish().await;
+}
+
+/// A name of this scenario's own: both backends' scenarios run side by side in one process, so
+/// what a job records in a static is kept under it.
+fn unique_name(what: &str) -> String {
+    format!("{what}-{}", uuid::Uuid::new_v4().simple())
+}
+
+/// How many runs of each [`GatedRuns`] job have started, by its name.
+static RUNS: std::sync::Mutex<Option<HashMap<String, usize>>> = std::sync::Mutex::new(None);
+
+fn runs(name: &str) -> usize {
+    RUNS.lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|runs| runs.get(name).copied())
+        .unwrap_or(0)
+}
+
+/// Gates whose run has returned (see [`GatedRuns`]).
+static ENDED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Each run waits for a gate of its own, `{name}-{run}` (the first run's is `{name}-1`), and
+/// completes with its run's number as its output.
+#[ishikari::job]
+#[derive(Clone)]
+struct GatedRuns {
+    name: String,
+}
+
+#[ishikari::worker]
+impl Worker for GatedRuns {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        let run = {
+            let mut runs = RUNS.lock().unwrap();
+            let run = runs
+                .get_or_insert_with(HashMap::new)
+                .entry(self.name.clone())
+                .or_default();
+            *run += 1;
+            *run
+        };
+        let gate = format!("{}-{run}", self.name);
+        while !OPEN_GATES.lock().unwrap().contains(&gate) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ENDED.lock().unwrap().push(gate);
+        Complete::default()
+            .output(&serde_json::json!({ "run": run }))
+            .into()
+    }
+}
+
+/// A job retried while it runs is claimed again at the same attempt (the interrupted one is
+/// refunded), so only its claims tell the claims apart: every outcome of the first is dropped.
+async fn a_stale_claims_outcome_is_dropped_once_its_job_is_claimed_again<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let id = ishikari::insert_with(Report, InsertOpts::new(), backend.pool())
+        .await
+        .unwrap()
+        .into_job()
+        .id;
+    let first = backend
+        .claim("default", "node-a", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(backend.retry_job(id).await.unwrap());
+    let second = backend
+        .claim("default", "node-b", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        (first.attempt, second.attempt),
+        (1, 1),
+        "claimed again at the same attempt"
+    );
+    assert_eq!(second.claims, first.claims + 1, "each claim counts one");
+
+    let later = chrono::Utc::now();
+    assert!(!backend.complete(&first, None).await.unwrap());
+    assert!(!backend
+        .error(&first, ErrorKind::Error, "late", later)
+        .await
+        .unwrap());
+    assert!(!backend.snooze(&first, 60).await.unwrap());
+    assert!(!backend.cancel(&first, Some("late")).await.unwrap());
+    let job = backend.job(id).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::Executing);
+    assert_eq!(job.claims, second.claims);
+    assert!(job.errors.is_empty(), "{:?}", job.errors);
+
+    let output = serde_json::json!({"run": 2});
+    assert!(backend.complete(&second, Some(&output)).await.unwrap());
+    let job = backend.job(id).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::Completed);
+    assert_eq!(job.output, Some(output));
+    h.finish().await;
+}
+
+/// As above, through an engine: the first run's result is dropped, and the second's kept.
+async fn a_run_of_a_job_retried_while_it_runs_is_dropped<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = engine(h.backend());
+    let name = unique_name("retried");
+    let id = engine
+        .insert(GatedRuns { name: name.clone() })
+        .await
+        .unwrap()
+        .id;
+    eventually("the job starts", Duration::from_secs(10), || async {
+        runs(&name) == 1
+    })
+    .await;
+    assert!(engine.retry_job(id).await.unwrap());
+    eventually("the job starts again", Duration::from_secs(10), || async {
+        runs(&name) == 2
+    })
+    .await;
+    assert_eq!(
+        engine.job(id).await.unwrap().unwrap().attempt,
+        1,
+        "claimed again at the same attempt"
+    );
+
+    // The first run ends while the second still runs.
+    let first = format!("{name}-1");
+    open_gate(&first);
+    eventually("the first run ends", Duration::from_secs(10), || async {
+        ENDED.lock().unwrap().contains(&first)
+    })
+    .await;
+    // Its outcome is written as soon as it returns; were it kept, the job would be finished.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state(&engine, id).await, JobState::Executing);
+
+    open_gate(&format!("{name}-2"));
+    wait_for(&engine, id, JobState::Completed).await;
+    let output: serde_json::Value = engine.job_output(id).await.unwrap().unwrap();
+    assert_eq!(
+        output,
+        serde_json::json!({"run": 2}),
+        "the second run's result"
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+/// Longer than any scenario waits, so a job that runs was not found by polling.
+const NEVER: Duration = Duration::from_secs(60);
+
+/// An engine whose queue polls only at start: a job inserted later runs only when it's woken.
+fn unpolled<B: Backend>(backend: B) -> Engine {
+    Engine::builder("woken")
+        .stager_interval(Duration::from_millis(50))
+        .with_queue(Queue::builder("default").interval(NEVER))
+        .start(backend)
+}
+
+async fn an_inserted_job_runs_without_waiting_for_the_poll<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let engine = unpolled(h.backend());
+    h.listening().await;
+
+    let id = ishikari::insert_with(Report, InsertOpts::new(), backend.pool())
+        .await
+        .unwrap()
+        .into_job()
+        .id;
+    wait_for(&engine, id, JobState::Completed).await;
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_staged_job_runs_without_waiting_for_the_poll<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let engine = unpolled(h.backend());
+    h.listening().await;
+
+    let at = chrono::Utc::now() + chrono::Duration::milliseconds(200);
+    let id = ishikari::insert_with(Report, InsertOpts::new().schedule_at(at), backend.pool())
+        .await
+        .unwrap()
+        .into_job()
+        .id;
+    wait_for(&engine, id, JobState::Completed).await;
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn resuming_wakes_a_listening_queue_before_its_next_poll<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = unpolled(h.backend());
+    h.listening().await;
+    engine.pause_queue("default").await.unwrap();
+    let id = engine.insert(Report).await.unwrap().id;
+    // The insert woke the queue, which claimed nothing.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state(&engine, id).await, JobState::Available);
+
+    engine.resume_queue("default").await.unwrap();
+    wait_for(&engine, id, JobState::Completed).await;
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+/// A row that can't be read as a job once claimed is discarded, saying why, and the rest of its
+/// batch runs.
+async fn a_claimed_row_that_cant_be_read_is_discarded<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let insert = || async {
+        ishikari::insert_with(Report, InsertOpts::new(), backend.pool())
+            .await
+            .unwrap()
+            .into_job()
+            .id
+    };
+    let (unreadable, mate) = (insert().await, insert().await);
+    h.break_errors(unreadable).await;
+    let engine = engine(h.backend());
+
+    wait_for(&engine, mate, JobState::Completed).await;
+    eventually("the row is discarded", Duration::from_secs(10), || async {
+        h.raw_state(unreadable).await.0 == "discarded"
+    })
+    .await;
+    let error = h.raw_state(unreadable).await.1.expect("an error");
+    assert!(
+        error.starts_with("its row couldn't be read as a job"),
+        "{error}"
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+/// An engine running `queues`, each polling every 20ms.
+fn engine_of<B: Backend>(backend: B, queues: &[&str]) -> Engine {
+    queues
+        .iter()
+        .fold(Engine::builder("queues"), |builder, queue| {
+            builder.with_queue(Queue::builder(queue).interval(Duration::from_millis(20)))
+        })
+        .start(backend)
+}
+
+async fn insert_into<B: Backend>(backend: &B, queue: &str) -> i64 {
+    ishikari::insert_with(Report, InsertOpts::new().queue(queue), backend.pool())
+        .await
+        .unwrap()
+        .into_job()
+        .id
+}
+
+async fn a_paused_queues_jobs_stay_available_while_other_queues_run<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let engine = engine_of(h.backend(), &["paused", "running"]);
+    assert!(engine.pause_queue("paused").await.unwrap());
+
+    let held = insert_into(&backend, "paused").await;
+    let ran = insert_into(&backend, "running").await;
+    wait_for(&engine, ran, JobState::Completed).await;
+    // Many polls later, the paused queue's job is still waiting.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state(&engine, held).await, JobState::Available);
+
+    assert!(engine.resume_queue("paused").await.unwrap());
+    wait_for(&engine, held, JobState::Completed).await;
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_pause_holds_on_every_node_and_across_restarts<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    // Paused from one app instance, before any engine runs.
+    let admin = h.backend();
+    assert!(admin.pause_queue("default").await.unwrap());
+    let id = insert_into(&admin, "default").await;
+
+    let first = engine_of(h.backend(), &["default"]);
+    let second = engine_of(h.backend(), &["default"]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state(&second, id).await, JobState::Available);
+
+    // A restart doesn't lift it.
+    first.shutdown(Duration::from_secs(1)).await;
+    let third = engine_of(h.backend(), &["default"]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state(&third, id).await, JobState::Available);
+
+    // Resumed from the other instance, a running node claims it.
+    assert!(admin.resume_queue("default").await.unwrap());
+    wait_for(&second, id, JobState::Completed).await;
+    second.shutdown(Duration::from_secs(1)).await;
+    third.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+/// Why each [`Watches`] job's run was told to stop, by its name.
+static SEEN: std::sync::Mutex<Option<HashMap<String, ishikari::CancelReason>>> =
+    std::sync::Mutex::new(None);
+
+fn seen(name: &str) -> Option<ishikari::CancelReason> {
+    SEEN.lock().unwrap().as_ref()?.get(name).copied()
+}
+
+/// Waits to be told to stop, records why, then completes.
+#[ishikari::job]
+#[derive(Clone)]
+struct Watches {
+    name: String,
+}
+
+#[ishikari::worker]
+impl Worker for Watches {
+    async fn perform(&self, ctx: Context) -> PerformResult {
+        tokio::select! {
+            _ = ctx.cancelled() => {}
+            _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("never told to stop"),
+        }
+        let reason = ctx.cancel_reason().expect("a cancelled run has a reason");
+        SEEN.lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(self.name.clone(), reason);
+        Complete::default().into()
+    }
+}
+
+async fn cancelling_a_running_job_tells_its_worker<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = engine(h.backend());
+    let name = unique_name("cancelled");
+    let id = engine
+        .insert(Watches { name: name.clone() })
+        .await
+        .unwrap()
+        .id;
+    wait_for(&engine, id, JobState::Executing).await;
+
+    assert!(engine
+        .cancel_job(id, Some("no longer needed"))
+        .await
+        .unwrap());
+    eventually("the worker is told", Duration::from_secs(10), || async {
+        seen(&name).is_some()
+    })
+    .await;
+    assert_eq!(seen(&name), Some(ishikari::CancelReason::Cancelled));
+    // Once the engine has stopped, the run's result (completed) has been written or dropped: it
+    // was dropped, and the job stays cancelled.
+    engine.shutdown(Duration::from_secs(5)).await;
+    let job = h.backend().job(id).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::Cancelled);
+    h.finish().await;
+}
+
+#[ishikari::job]
+#[derive(Clone)]
+struct SnoozesForever;
+
+#[ishikari::worker]
+impl Worker for SnoozesForever {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        Snooze(u64::MAX).into()
+    }
+}
+
+async fn a_snooze_too_long_to_write_is_cut_to_the_longest_backoff<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = engine(h.backend());
+    let id = engine.insert(SnoozesForever).await.unwrap().id;
+    wait_for(&engine, id, JobState::Scheduled).await;
+    let job = engine.job(id).await.unwrap().unwrap();
+    let wait = (job.scheduled_at - chrono::Utc::now()).as_seconds_f64();
+    let longest = ishikari::Backoff::MAX_DELAY.as_secs_f64();
+    assert!(wait > longest - 60.0 && wait <= longest, "{wait}");
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+#[ishikari::job]
+#[derive(Clone)]
+struct Ping {
+    n: i32,
+}
+
+#[ishikari::worker]
+impl Worker for Ping {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        Complete::default().into()
+    }
+}
+
+async fn an_entry_is_run_now_as_its_own_job<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let crons = ishikari::Crons::of(&backend);
+    let yearly = ishikari::CronEntry::new("yearly", "0 0 1 1 *", &Ping { n: 7 })
+        .unwrap()
+        .priority(2)
+        .tag("agent");
+    crons.put(&yearly).await.unwrap();
+    crons.pause("yearly").await.unwrap();
+
+    let Some(ishikari::Inserted::New(job)) = crons.run_now("yearly").await.unwrap() else {
+        panic!("a new job");
+    };
+    assert_eq!(job.worker, std::any::type_name::<Ping>());
+    assert_eq!(job.args["n"], 7);
+    assert_eq!(job.priority, 2);
+    assert_eq!(job.tags, ["agent"]);
+    let meta = job.meta.clone().unwrap();
+    assert_eq!(meta["cron"], "yearly");
+    assert_eq!(meta["run_now"], true);
+    assert!(job.scheduled_at <= chrono::Utc::now());
+    assert!(crons.run_now("never-was").await.unwrap().is_none());
+
+    // In the caller's transaction: rolled back with it.
+    let mut tx = h.begin(&backend).await;
+    crons.run_now_in(&mut tx, "yearly").await.unwrap().unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(stored_slots(&backend, "yearly").await.len(), 1);
+    h.finish().await;
+}
+
+async fn entries_are_listed_by_a_prefix_of_their_names_or_by_a_tag<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let crons = ishikari::Crons::of(&h.backend());
+    for (name, tag) in [
+        ("tenant-42:digest", "digest"),
+        ("tenant-42:sync", "sync"),
+        ("tenant-420:digest", "digest"),
+        ("tenant_4%:odd", "digest"),
+        ("tenant-4x:odd", "sync"),
+    ] {
+        let entry = ishikari::CronEntry::new(name, "0 * * * *", &Ping { n: 1 })
+            .unwrap()
+            .tag(tag);
+        crons.put(&entry).await.unwrap();
+    }
+    let names = |entries: Vec<ishikari::StoredCron>| {
+        entries
+            .iter()
+            .map(|e| e.name().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        names(crons.list_by_prefix("tenant-42:").await.unwrap()),
+        ["tenant-42:digest", "tenant-42:sync"]
+    );
+    // `%` and `_` are matched as they are, not as wildcards, and case counts.
+    assert_eq!(
+        names(crons.list_by_prefix("tenant_4%").await.unwrap()),
+        ["tenant_4%:odd"]
+    );
+    assert_eq!(crons.list_by_prefix("tenant_").await.unwrap().len(), 1);
+    assert!(crons.list_by_prefix("TENANT").await.unwrap().is_empty());
+    assert_eq!(crons.list_by_prefix("").await.unwrap().len(), 5);
+    assert_eq!(
+        names(crons.list_by_tag("sync").await.unwrap()),
+        ["tenant-42:sync", "tenant-4x:odd"]
+    );
+    assert!(crons.list_by_tag("none").await.unwrap().is_empty());
+    h.finish().await;
+}
+
+async fn entries_are_listed_with_what_they_insert<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let crons = ishikari::Crons::of(&h.backend());
+    let chicago = ishikari::CronEntry::new("b-daily", "0 7 * * *", &Ping { n: 7 })
+        .unwrap()
+        .timezone(ishikari::chrono_tz::America::Chicago)
+        .queue("reports")
+        .priority(2)
+        .max_attempts(3)
+        .tag("agent");
+    crons.put(&chicago).await.unwrap();
+    let often = ishikari::CronEntry::new("a-often", "* * * * * *", &Ping { n: 1 }).unwrap();
+    crons.put(&often).await.unwrap();
+
+    let all = crons.list().await.unwrap();
+    let names: Vec<_> = all.iter().map(|e| e.name()).collect();
+    assert_eq!(names, ["a-often", "b-daily"]);
+    let daily = &all[1];
+    assert_eq!(daily.pattern(), "0 7 * * *");
+    assert_eq!(daily.timezone(), ishikari::chrono_tz::America::Chicago);
+    assert_eq!(daily.queue(), "reports");
+    assert_eq!(daily.priority(), 2);
+    assert_eq!(daily.max_attempts(), 3);
+    assert_eq!(daily.tags(), ["agent"]);
+    assert_eq!(
+        daily.args(),
+        &serde_json::json!({"ishikari_worker": "Ping", "n": 7})
+    );
+    // The job's own queue and attempts, unless the entry sets them.
+    let often = &all[0];
+    assert_eq!(often.queue(), "default");
+    assert_eq!(often.max_attempts(), 20);
+    h.finish().await;
+}
+
+/// The database refuses a cron entry's tag a job couldn't have: NULL, or over 255 characters.
+async fn a_null_or_too_long_cron_tag_is_refused<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    assert!(
+        h.put_cron_with_a_null_tag().await.is_err(),
+        "a tag can't be NULL"
+    );
+    let crons = ishikari::Crons::of(&h.backend());
+    let long = ishikari::CronEntry::new("long", "* * * * *", &Ping { n: 1 })
+        .unwrap()
+        .tag("t".repeat(256));
+    assert!(crons.put(&long).await.is_err(), "nor longer than 255");
+    // Nor changed to one.
+    let fine = ishikari::CronEntry::new("long", "* * * * *", &Ping { n: 1 })
+        .unwrap()
+        .tag("t".repeat(255));
+    crons.put(&fine).await.unwrap();
+    assert!(crons.put(&long).await.is_err(), "nor changed to one");
+    assert!(
+        h.give_cron_a_null_tag("long").await.is_err(),
+        "nor to a NULL one"
+    );
+    assert_eq!(
+        crons.get("long").await.unwrap().unwrap().tags()[0].len(),
+        255
+    );
+    h.finish().await;
+}
+
+#[ishikari::job]
+#[derive(Clone)]
+struct Fetch {
+    town: i64,
+    page: i64,
+}
+
+#[ishikari::worker]
+impl Worker for Fetch {
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        Complete::default().into()
+    }
+}
+
+/// Unique by default, through the worker.
+#[ishikari::job]
+#[derive(Clone)]
+struct Digest {
+    town: i64,
+}
+
+#[ishikari::worker]
+impl Worker for Digest {
+    fn unique(&self) -> Option<Unique> {
+        Some(Unique::new())
+    }
+
+    async fn perform(&self, _ctx: Context) -> PerformResult {
+        Complete::default().into()
+    }
+}
+
+async fn once_per_period_holds_after_completion<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let hourly =
+        || InsertOpts::new().unique(Unique::new().period(Duration::from_secs(3600)).all_states());
+    let first = ishikari::insert_with(Fetch { town: 1, page: 1 }, hourly(), backend.pool())
+        .await
+        .unwrap();
+    let engine = engine(h.backend());
+    wait_for(&engine, first.job().id, JobState::Completed).await;
+    let again = ishikari::insert_with(Fetch { town: 1, page: 1 }, hourly(), backend.pool())
+        .await
+        .unwrap();
+    assert!(again.is_duplicate(), "still this hour's job");
+    assert_eq!(again.job().id, first.job().id);
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn a_unique_job_is_inserted_once_while_it_is_incomplete<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let by_town = || InsertOpts::new().unique(Unique::new().args(["town"]));
+    let first = ishikari::insert_with(Fetch { town: 7, page: 1 }, by_town(), backend.pool())
+        .await
+        .unwrap();
+    assert!(!first.is_duplicate());
+    // Same town, another page: the same job, since only `town` counts.
+    let again = ishikari::insert_with(Fetch { town: 7, page: 2 }, by_town(), backend.pool())
+        .await
+        .unwrap();
+    assert!(again.is_duplicate());
+    assert_eq!(again.job().id, first.job().id);
+    // Another town is another job.
+    let other = ishikari::insert_with(Fetch { town: 8, page: 1 }, by_town(), backend.pool())
+        .await
+        .unwrap();
+    assert!(!other.is_duplicate());
+
+    // The worker's own uniqueness applies to a plain insert.
+    let d1 = ishikari::insert(Digest { town: 1 }, backend.pool())
+        .await
+        .unwrap();
+    let d2 = ishikari::insert(Digest { town: 1 }, backend.pool())
+        .await
+        .unwrap();
+    assert_eq!(d1.id, d2.id);
+
+    // Once the job completes, its key is free again.
+    let engine = engine(h.backend());
+    wait_for(&engine, first.job().id, JobState::Completed).await;
+    let after = ishikari::insert_with(Fetch { town: 7, page: 3 }, by_town(), backend.pool())
+        .await
+        .unwrap();
+    assert!(
+        !after.is_duplicate(),
+        "a completed job no longer holds the key"
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn options_are_stored_and_a_scheduled_job_waits<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let backend = h.backend();
+    let opts = InsertOpts::new()
+        .priority(2)
+        .max_attempts(4)
+        .tag("feeds")
+        .meta(serde_json::json!({"by": "test"}))
+        .schedule_in(Duration::from_millis(1000));
+    let job = ishikari::insert_with(Fetch { town: 1, page: 1 }, opts, backend.pool())
+        .await
+        .unwrap()
+        .into_job();
+    assert_eq!(
+        (job.priority, job.max_attempts, job.tags.clone()),
+        (2, 4, vec!["feeds".to_string()])
+    );
+    assert_eq!(job.meta, Some(serde_json::json!({"by": "test"})));
+    let stored = backend.job(job.id).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            stored.priority,
+            stored.max_attempts,
+            stored.tags,
+            stored.meta
+        ),
+        (2, 4, job.tags, job.meta)
+    );
+    assert_eq!(stored.state, JobState::Scheduled);
+
+    let engine = engine(h.backend());
+    wait_for(&engine, job.id, JobState::Completed).await;
+    let ran = engine.job(job.id).await.unwrap().unwrap();
+    assert!(
+        ran.attempted_at.unwrap() >= job.scheduled_at,
+        "not before its time"
+    );
+    engine.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+/// A queue started on its own, beside an engine that only rescues, heartbeats for its node: its
+/// job, running past the node timeout, is left alone.
+async fn a_long_job_on_a_standalone_queue_is_not_rescued<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let gate = unique_name("standalone");
+    let id = ishikari::insert_with(
+        Gated { gate: gate.clone() },
+        InsertOpts::new(),
+        h.backend().pool(),
+    )
+    .await
+    .unwrap()
+    .into_job()
+    .id;
+    let rescuer = Engine::builder("rescuer")
+        .heartbeat_interval(Duration::from_millis(50))
+        .node_timeout(Duration::from_secs(3))
+        .rescue_interval(Duration::from_millis(50))
+        .start(h.backend());
+    Queue::builder("default")
+        .interval(Duration::from_millis(20))
+        .build(std::sync::Arc::new(h.backend()), std::sync::Arc::new(()))
+        .heartbeat_interval(Duration::from_millis(50))
+        .start();
+    wait_for(&rescuer, id, JobState::Executing).await;
+    // Past the node timeout, and many rescues later.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    open_gate(&gate);
+
+    wait_for(&rescuer, id, JobState::Completed).await;
+    let job = rescuer.job(id).await.unwrap().unwrap();
+    assert_eq!(
+        (job.attempt, job.errors.len()),
+        (1, 0),
+        "run once, never rescued"
+    );
+    let by = &job.attempted_by.unwrap()[0];
+    let nodes = h.nodes().await;
+    let queues = &nodes.iter().find(|(name, _)| name == by).unwrap().1;
+    assert_eq!(queues, &["default"], "the queue's node heartbeats");
+    rescuer.shutdown(Duration::from_secs(1)).await;
+    h.finish().await;
+}
+
+async fn shutdown_waits_for_running_jobs<H: Harness>() {
+    let Some(h) = H::start().await else { return };
+    let engine = engine(h.backend());
+    let gate = unique_name("shutdown");
+    let id = engine
+        .insert(Gated { gate: gate.clone() })
+        .await
+        .unwrap()
+        .id;
+    wait_for(&engine, id, JobState::Executing).await;
+    // A job can start before the node's first heartbeat lands.
+    eventually("the node is recorded", Duration::from_secs(10), || async {
+        h.nodes().await.len() == 1
+    })
+    .await;
+
+    // The job ends only once shutdown has begun (its first poll tells the queues to stop), and
+    // the queue has had time to see it: one still claiming then counts the job as finished
+    // before it drains, not during.
+    let (report, ()) = tokio::join!(engine.shutdown(Duration::from_secs(5)), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        open_gate(&gate);
+    });
+    assert_eq!(
+        report,
+        ishikari::Shutdown {
+            finished: 1,
+            returned: 0
+        }
+    );
+    let job = h.backend().job(id).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::Completed);
+    assert!(h.nodes().await.is_empty(), "the node's row is removed");
     h.finish().await;
 }
