@@ -1,7 +1,8 @@
 # Ishikari
 
-Background jobs for Rust, stored in Postgres, or SQLite on a single machine. Jobs are rows, so you insert them in the same
-transaction as your own writes, and they survive restarts, deploys and crashed nodes.
+Background jobs for Rust, stored in Postgres, or SQLite on a single machine. Jobs are rows, so
+you insert them in the same transaction as your own writes, and they survive restarts, deploys
+and crashed nodes.
 
 - **Workers** are plain structs with `#[ishikari::job]` and `#[ishikari::worker]`.
 - **Queues** run a set number of jobs at once, with retries, backoff and per-job timeouts.
@@ -190,7 +191,7 @@ tx.commit().await?;
 
 Workers, retries, scheduling, unique jobs, pausing, rescue, crons (`Crons::of(&sqlite)`),
 pipelines, DAGs and sagas work as on Postgres. Several processes on one machine can share the
-file, but not a fleet: SQLite has one writer, so that's what Postgres is for. A queue
+file; a fleet of machines should use Postgres (SQLite has one writer, on one disk). A queue
 finds new jobs by watching the file (`PRAGMA data_version`) rather than through `LISTEN`.
 
 - `Sqlite::connect` turns on WAL, a busy timeout, foreign keys and `synchronous = NORMAL`. If
