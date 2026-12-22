@@ -741,7 +741,6 @@ impl Backend for Sqlite {
                 }
             };
             delay = Duration::from_millis(100);
-            wake_all(&wakes);
             let mut seen = None;
             loop {
                 match sqlx::query_scalar::<_, i64>("PRAGMA data_version")
@@ -749,7 +748,9 @@ impl Backend for Sqlite {
                     .await
                 {
                     Ok(version) => {
-                        if seen.is_some_and(|seen| seen != version) {
+                        // Woken on the first read too, for what was written while nothing
+                        // watched: only after it, so a write between can't go unseen.
+                        if seen.is_none_or(|seen| seen != version) {
                             wake_all(&wakes);
                         }
                         seen = Some(version);
