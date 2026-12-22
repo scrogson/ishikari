@@ -1,6 +1,6 @@
 # Ishikari
 
-Background jobs for Rust, stored in Postgres. Jobs are rows, so you insert them in the same
+Background jobs for Rust, stored in Postgres, or SQLite on a single machine. Jobs are rows, so you insert them in the same
 transaction as your own writes, and they survive restarts, deploys and crashed nodes.
 
 - **Workers** are plain structs with `#[ishikari::job]` and `#[ishikari::worker]`.
@@ -28,7 +28,7 @@ transaction as your own writes, and they survive restarts, deploys and crashed n
 - **Admin dashboard** (`ishikari-admin`): an axum router you mount inside your app, behind your
   own auth.
 
-PostgreSQL 12 or later, and Rust 1.94 or later (sqlx 0.9).
+PostgreSQL 12 or later (or SQLite, with the `sqlite` feature), and Rust 1.94 or later (sqlx 0.9).
 
 ## Install
 
@@ -161,6 +161,45 @@ included.
 `engine.resume_queue("mail")`: they wait, available, and jobs already running finish. The pause is
 kept in the database (schema v12), so it holds across nodes and restarts; `Postgres` has the same
 calls, with `is_queue_paused` and `paused_queues`, for an app instance that runs no engine.
+
+### SQLite
+
+For one machine (an embedded or desktop app, a CLI, tests, a small deployment), the `sqlite`
+feature stores jobs in a file instead:
+
+```toml
+ishikari = { version = "0.9", features = ["sqlite"] }
+```
+
+```rust
+use ishikari::{Engine, Queue, Sqlite};
+
+let sqlite = Sqlite::connect("jobs.db").await?; // or "sqlite::memory:" in tests
+sqlite.migrate().await?;
+
+let engine = Engine::builder("my-app")
+    .with_queue(Queue::builder("default").concurrency(10))
+    .start(sqlite.clone());
+
+engine.insert(SendWelcome { user_id: 42 }).await?;
+// or in your own transaction, on the same file:
+let mut tx = sqlite.pool().begin_with("BEGIN IMMEDIATE").await?;
+ishikari::insert(SendWelcome { user_id: 42 }, &mut *tx).await?;
+tx.commit().await?;
+```
+
+Workers, retries, scheduling, unique jobs, pausing, rescue, crons (`Crons::of(&sqlite)`),
+pipelines, DAGs and sagas work as on Postgres. Several processes on one machine can share the
+file, but not a fleet: SQLite has one writer, so that's what Postgres is for. A queue
+finds new jobs by watching the file (`PRAGMA data_version`) rather than through `LISTEN`.
+
+- `Sqlite::connect` turns on WAL, a busy timeout, foreign keys and `synchronous = NORMAL`. If
+  you pass your own pool to `Sqlite::new`, give it the same settings. Without them, writes
+  under load wait on the disk and time out.
+- Begin your own write transactions with `BEGIN IMMEDIATE`. A plain `BEGIN` that reads before
+  it writes can fail with `SQLITE_BUSY` when another connection writes first.
+- Not on SQLite: the admin dashboard, definition runs, uploaded node types and secrets, which
+  take a Postgres pool, and schemas (`EngineBuilder::schema`). Use a file of its own instead.
 
 ## Workflows
 
