@@ -24,7 +24,9 @@
 use crate::{Backend, ErrorKind, Inserted, Job, JobState, PausedQueue};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
+};
 use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use std::{collections::HashMap, fmt::Debug, str::FromStr, sync::Arc, time::Duration};
 use tokio::{sync::Notify, task::JoinHandle};
@@ -37,6 +39,16 @@ mod workflows;
 /// The Postgres version this schema matches, kept in `PRAGMA user_version`.
 const SCHEMA_VERSION: i64 = 13;
 
+/// How long [`Sqlite::connect`]'s connections wait for another's write lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether `e` is `SQLITE_BUSY` (or one of its extended codes).
+fn is_busy(e: &dyn sqlx::error::DatabaseError) -> bool {
+    e.code()
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| code & 0xff == 5)
+}
+
 /// How often a connection checks whether another one has written.
 const WATCH_EVERY: Duration = Duration::from_millis(50);
 
@@ -47,41 +59,74 @@ pub struct Sqlite {
 }
 
 impl Sqlite {
-    /// Storage on `pool`. Its connections should use WAL and a busy timeout, as
-    /// [`Sqlite::connect`]'s do; without them concurrent writers fail with `SQLITE_BUSY`.
+    /// Storage on `pool`. Its connections should use WAL, a busy timeout and
+    /// `synchronous = NORMAL`, as [`Sqlite::connect`]'s do: without the first two, concurrent
+    /// writers fail with `SQLITE_BUSY`; without the last, every commit waits for the disk, and
+    /// under load writes queue for the lock long enough to time out (a heartbeat among them, so a
+    /// live node's jobs are rescued).
     pub fn new(pool: SqlitePool) -> Self {
         Self {
             pool: Arc::new(pool),
         }
     }
 
-    /// Open (creating it if need be) the database at `url`: a path or `sqlite:` URL. Uses WAL and
-    /// a busy timeout, and enforces foreign keys.
+    /// Open (creating it if need be) the database at `url`: a path or `sqlite:` URL. Uses WAL, a
+    /// busy timeout and `synchronous = NORMAL`, and enforces foreign keys. With WAL, `NORMAL`
+    /// never corrupts the file; a power loss (not a crash of the process) can lose the last
+    /// commits.
     pub async fn connect(url: &str) -> Result<Self, sqlx::Error> {
         let options = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5))
-            .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(8)
-            .connect_with(options)
-            .await?;
-        Ok(Self::new(pool))
+            .busy_timeout(BUSY_TIMEOUT)
+            .foreign_keys(true)
+            .synchronous(SqliteSynchronous::Normal);
+        // Turning a new file to WAL takes an exclusive lock SQLite doesn't wait for: processes
+        // opening it together get `SQLITE_BUSY` at once. Try again, as long as a busy write would.
+        let started = std::time::Instant::now();
+        let mut delay = Duration::from_millis(10);
+        loop {
+            match SqlitePoolOptions::new()
+                .max_connections(8)
+                .connect_with(options.clone())
+                .await
+            {
+                Err(sqlx::Error::Database(e))
+                    if is_busy(e.as_ref()) && started.elapsed() + delay < BUSY_TIMEOUT =>
+                {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_millis(200));
+                }
+                opened => return opened.map(Self::new),
+            }
+        }
     }
 
-    /// Create or update the tables (idempotent).
+    /// Create or update the tables (idempotent), in one transaction, so processes starting
+    /// together don't race. A file a newer ishikari has migrated is refused, not downgraded.
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
-        let mut conn = self.pool.acquire().await?;
+        let mut tx = self.write_tx().await?;
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut *tx)
+            .await?;
+        if version > SCHEMA_VERSION {
+            return Err(sqlx::Error::Configuration(
+                format!(
+                    "the database's ishikari schema is version {version}, newer than this \
+                     ishikari's ({SCHEMA_VERSION}): upgrade ishikari"
+                )
+                .into(),
+            ));
+        }
         sqlx::raw_sql(include_str!("sqlite/schema.sql"))
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {SCHEMA_VERSION}"
         )))
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await
     }
 
     /// The pool the storage runs on.
