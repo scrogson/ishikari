@@ -45,8 +45,9 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
   file: `connect` uses WAL with `synchronous = NORMAL` (with SQLite's default, `FULL`, writes
   under load wait on the disk past the busy timeout and fail; `NORMAL` can lose the last commits
   to a power loss, not to a crash of the process) and waits out processes opening a new file
-  together; `migrate` runs in one transaction and
-  refuses a file a newer ishikari migrated.
+  together; `migrate` runs in one transaction,
+  refuses a file a newer ishikari migrated, and keeps its version in `ishikari_schema`, leaving
+  `PRAGMA user_version` to the host.
 - Queues can be paused and resumed while engines run: `Postgres::pause_queue`, `resume_queue`,
   `is_queue_paused` and `paused_queues`, and `Engine::pause_queue`, `resume_queue` and `paused_queues`. No node
   claims a paused queue's jobs, which wait as available, until it's resumed; jobs already running

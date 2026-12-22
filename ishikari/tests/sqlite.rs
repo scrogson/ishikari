@@ -52,18 +52,50 @@ async fn migrate_refuses_a_file_from_a_newer_ishikari() {
     let file = File::new();
     let sqlite = Sqlite::connect(file.url()).await.unwrap();
     sqlite.migrate().await.unwrap();
-    sqlx::query("PRAGMA user_version = 99")
+    sqlx::query("UPDATE ishikari_schema SET version = 99")
         .execute(sqlite.pool())
         .await
         .unwrap();
 
     let error = sqlite.migrate().await.unwrap_err();
     assert!(error.to_string().contains("newer"), "{error}");
-    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+    assert_eq!(schema_version(&sqlite).await, 99, "the newer version stays");
+}
+
+/// ishikari's schema version, as `migrate` keeps it.
+async fn schema_version(sqlite: &Sqlite) -> i64 {
+    sqlx::query_scalar("SELECT version FROM ishikari_schema")
         .fetch_one(sqlite.pool())
         .await
+        .unwrap()
+}
+
+/// `PRAGMA user_version` is the host's, for its own schema in the same file: `migrate` neither
+/// reads nor writes it.
+#[tokio::test]
+async fn migrate_leaves_the_hosts_user_version_alone() {
+    for hosts in [5, 13, 20] {
+        let file = File::new();
+        let sqlite = Sqlite::connect(file.url()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA user_version = {hosts}"
+        )))
+        .execute(sqlite.pool())
+        .await
         .unwrap();
-    assert_eq!(version, 99, "the newer version stays");
+
+        sqlite.migrate().await.unwrap();
+        let user_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(sqlite.pool())
+            .await
+            .unwrap();
+        assert_eq!(user_version, hosts);
+        let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM ishikari_jobs")
+            .fetch_one(sqlite.pool())
+            .await
+            .unwrap();
+        assert_eq!(jobs, 0, "the tables exist");
+    }
 }
 
 #[tokio::test]
@@ -78,12 +110,7 @@ async fn opening_and_migrating_a_new_file_together() {
     for result in migrated {
         result.unwrap();
     }
-    let sqlite = opened[0].as_ref().unwrap();
-    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(sqlite.pool())
-        .await
-        .unwrap();
-    assert!(version > 0);
+    assert!(schema_version(opened[0].as_ref().unwrap()).await > 0);
 }
 
 /// A job that writes to the host's own table on the same file, as an app's would, then takes a
@@ -117,6 +144,39 @@ impl Worker for Work {
         }
         Complete::default().into()
     }
+}
+
+/// An in-memory database (as in a host's tests) is one database across the pool's connections:
+/// jobs inserted on one are claimed, run and completed on others.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_memory_database_runs_jobs() {
+    let sqlite = Sqlite::connect("sqlite::memory:").await.unwrap();
+    sqlite.migrate().await.unwrap();
+    sqlx::query("CREATE TABLE runs (job_id INTEGER, node TEXT, attempt INTEGER)")
+        .execute(sqlite.pool())
+        .await
+        .unwrap();
+    let engine = Engine::builder("memory")
+        .with_state(std::sync::Arc::new(sqlite.pool().clone()))
+        .with_queue(Queue::builder("default").concurrency(5))
+        .start(sqlite.clone());
+    for _ in 0..20 {
+        engine.insert(Work { ms: 5 }).await.unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let left = loop {
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM ishikari_jobs WHERE state <> 'completed'")
+                .fetch_one(sqlite.pool())
+                .await
+                .unwrap();
+        if left == 0 || Instant::now() > deadline {
+            break left;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    engine.shutdown(Duration::from_secs(1)).await;
+    assert_eq!(left, 0);
 }
 
 /// Not a test of its own (so ignored): the engine `processes_share_a_file` starts in each
