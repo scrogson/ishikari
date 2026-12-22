@@ -59,11 +59,12 @@ pub struct Sqlite {
 }
 
 impl Sqlite {
-    /// Storage on `pool`. Its connections should use WAL, a busy timeout and
-    /// `synchronous = NORMAL`, as [`Sqlite::connect`]'s do: without the first two, concurrent
-    /// writers fail with `SQLITE_BUSY`; without the last, every commit waits for the disk, and
-    /// under load writes queue for the lock long enough to time out (a heartbeat among them, so a
-    /// live node's jobs are rescued).
+    /// Storage on `pool`. Its connections should use WAL and a busy timeout, as
+    /// [`Sqlite::connect`]'s do: without them concurrent writers fail with `SQLITE_BUSY`. They
+    /// should also use `synchronous = NORMAL`, unless every commit must survive a power loss:
+    /// with `FULL`, each commit waits for the disk, and under load writes can wait past the busy
+    /// timeout and fail (with a short `node_timeout`, heartbeats among them, so live nodes' jobs
+    /// are rescued).
     pub fn new(pool: SqlitePool) -> Self {
         Self {
             pool: Arc::new(pool),
@@ -71,9 +72,15 @@ impl Sqlite {
     }
 
     /// Open (creating it if need be) the database at `url`: a path or `sqlite:` URL. Uses WAL, a
-    /// busy timeout and `synchronous = NORMAL`, and enforces foreign keys. With WAL, `NORMAL`
-    /// never corrupts the file; a power loss (not a crash of the process) can lose the last
-    /// commits.
+    /// busy timeout and `synchronous = NORMAL`, and enforces foreign keys.
+    ///
+    /// With WAL, `NORMAL` never corrupts the file, and a crash of the process loses nothing; a
+    /// power loss or a crash of the OS can lose the last commits, inserts included (a job
+    /// inserted, acknowledged to a client, then gone). Lost outcomes only mean a job runs again.
+    /// When every commit must survive a power loss, open a pool with `synchronous = FULL` and
+    /// pass it to [`Sqlite::new`].
+    ///
+    /// Processes opening a new file together wait for each other (for about the busy timeout).
     pub async fn connect(url: &str) -> Result<Self, sqlx::Error> {
         let options = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
@@ -105,6 +112,14 @@ impl Sqlite {
     /// Create or update the tables (idempotent), in one transaction, so processes starting
     /// together don't race. A file a newer ishikari has migrated is refused, not downgraded.
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
+        // Up to date: done, without the write lock, which processes running jobs on the file
+        // would make it wait for.
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&*self.pool)
+            .await?;
+        if version == SCHEMA_VERSION {
+            return Ok(());
+        }
         let mut tx = self.write_tx().await?;
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut *tx)

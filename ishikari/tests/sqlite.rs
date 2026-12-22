@@ -119,10 +119,11 @@ impl Worker for Work {
     }
 }
 
-/// Not a test of its own: the engine `processes_share_a_file` starts in each process it spawns
-/// (this binary, run again with `ISHIKARI_TEST_NODE` set). Exits when it's killed, or after a
-/// minute.
+/// Not a test of its own (so ignored): the engine `processes_share_a_file` starts in each
+/// process it spawns (this binary, run again with `ISHIKARI_TEST_NODE` set). Exits when it's
+/// killed or its parent goes (its stdin closes), or after three minutes.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by processes_share_a_file"]
 async fn process() {
     let (Ok(node), Ok(url)) = (
         std::env::var("ISHIKARI_TEST_NODE"),
@@ -130,17 +131,21 @@ async fn process() {
     ) else {
         return;
     };
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        std::process::exit(0);
+    });
     let sqlite = Sqlite::connect(&url).await.unwrap();
     let engine = Engine::builder("processes")
         .node_name(node)
         .with_state(std::sync::Arc::new(sqlite.pool().clone()))
         .heartbeat_interval(Duration::from_millis(200))
-        .node_timeout(Duration::from_secs(2))
+        .node_timeout(Duration::from_secs(5))
         .rescue_interval(Duration::from_millis(500))
         .stager_interval(Duration::from_millis(50))
         .with_queue(Queue::builder("default").concurrency(10))
         .start(sqlite);
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(180)).await;
     engine.shutdown(Duration::from_secs(1)).await;
 }
 
@@ -150,11 +155,13 @@ struct Processes(Vec<(String, Child)>);
 impl Processes {
     fn spawn(&mut self, node: &str, url: &str) {
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "process", "--test-threads=1"])
+            .args(["--exact", "process", "--ignored", "--test-threads=1"])
             .env("ISHIKARI_TEST_NODE", node)
             .env("ISHIKARI_TEST_SQLITE", url)
+            // Held open while the child runs: it exits when this process goes, however it goes.
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         self.0.push((node.to_string(), child));

@@ -43,8 +43,9 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
   `Sqlite::cancel_saga`); definition runs and secrets don't yet. `Sqlite::connect(path)` then
   `migrate()`, and `Engine::builder(..).start(sqlite)`. Processes on one machine can share the
   file: `connect` uses WAL with `synchronous = NORMAL` (with SQLite's default, `FULL`, writes
-  under load waited on the disk until heartbeats timed out and live nodes' jobs were rescued)
-  and waits out processes opening a new file together; `migrate` runs in one transaction and
+  under load wait on the disk past the busy timeout and fail; `NORMAL` can lose the last commits
+  to a power loss, not to a crash of the process) and waits out processes opening a new file
+  together; `migrate` runs in one transaction and
   refuses a file a newer ishikari migrated.
 - Queues can be paused and resumed while engines run: `Postgres::pause_queue`, `resume_queue`,
   `is_queue_paused` and `paused_queues`, and `Engine::pause_queue`, `resume_queue` and `paused_queues`. No node
