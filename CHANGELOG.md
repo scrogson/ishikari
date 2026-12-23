@@ -12,15 +12,15 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
 - `Complete` is no longer a tuple struct: build it with `Complete::default().message(..)` (and
   `.output(..)`) instead of `Complete(Some(..))`.
 - `Job` has a new field, `output`.
-- `Engine`, `Queue` and `Stager` take no type parameter: an engine is one type whichever backend
-  it was started on (`EngineBuilder::start` takes any backend). `Queue::storage` is no longer
-  public.
-- `Engine::insert_tx` is gone, and `Engine::insert_with` takes no connection: the engine inserts
-  on its own pool. To insert in your own transaction, use `ishikari::insert(job, &mut *tx)`, which
-  inserts into the transaction's database and doesn't apply an engine's schema. If your engine
-  runs on a schema other than the connection's search path, name it:
-  `ishikari::insert_with(job, InsertOpts::new().schema("jobs"), &mut *tx).await?.into_job()`.
-  Otherwise the job can land in tables on the search path that no engine reads.
+- **Inserting in your own transaction into an engine's schema.** `Engine::insert_tx` is
+  deprecated (it still works, and still applies the engine's schema) and goes in the next release.
+  Its replacement, `ishikari::insert(job, &mut *tx)`, doesn't apply any engine's schema: if your
+  engine runs on a schema other than the connection's search path, name it,
+  `ishikari::insert_with(job, InsertOpts::new().schema("jobs"), &mut *tx).await?.into_job()`, or
+  the job lands in tables on the search path that no engine reads, and never runs.
+- `Engine::insert_with` takes no connection: it inserts on the engine's own pool. For your own
+  transaction, use `ishikari::insert_with` as above.
+- `Queue::storage` is no longer public.
 - `insert`, `insert_with` and `insert_all` take a connection or transaction of either database
   (`A::Database: ishikari::JobDatabase`, sealed: Postgres, and SQLite with the feature), as
   `Pipeline::run`, `Dag::run`, `Saga::run` and `Workflow::progress` do. Concrete call sites are unchanged; in
@@ -35,6 +35,9 @@ Migrations **v12** (paused queues) and **v13** (job outputs).
 
 ### Added
 
+- `EngineBuilder::start`, `QueueBuilder::build` and `Stager::new` take any backend (`ishikari::Backend`,
+  sealed: `Postgres`, and `Sqlite` with the feature); the `Engine`, `Queue` and `Stager` they
+  return are one type whichever it was.
 - `ishikari::QueueBuilder`, the type `Queue::builder` returns, is exported, so a host can name it.
 - A SQLite backend, behind the `sqlite` feature (`ishikari::Sqlite`), for one host: embedded apps,
   CLIs, tests and small deployments. Plain jobs, retries, scheduling, uniqueness, pausing, rescue,
