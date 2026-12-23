@@ -522,19 +522,20 @@ impl Engine {
         Box::pin(async move { inserted.await.map(Inserted::into_job) })
     }
 
-    /// Insert a job in the caller's transaction (`&mut *tx`), into this engine's schema, as 0.8
-    /// did.
+    /// Insert a job in the caller's Postgres transaction (`&mut *tx`), into this engine's schema,
+    /// as 0.8 did.
     #[deprecated(
         since = "0.9.0",
-        note = "use `ishikari::insert_with(job, InsertOpts::new().schema(..), &mut *tx)`, naming \
-                the engine's schema: `ishikari::insert` alone doesn't apply it, and a job outside \
-                the engine's schema never runs"
+        note = "use `ishikari::insert_with(job, InsertOpts::new().schema(..), &mut *tx)` and \
+                `.into_job()`, naming the engine's schema (`ishikari::insert` doesn't apply it, and \
+                a job outside it never runs); for an engine with no schema, `ishikari::insert`"
     )]
     pub fn insert_tx<'c, J, A>(&self, job: J, conn: A) -> BoxFuture<'c, Result<Job, sqlx::Error>>
     where
         J: Debug + Serialize + Worker + Send + Sync + 'static,
-        A: sqlx::Acquire<'c> + Send + 'c,
-        A::Database: crate::JobDatabase,
+        // Postgres only, as in 0.8: a connection to another database than the engine's would
+        // put the job where it never runs.
+        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
     {
         let opts = match self.storage.schema() {
             Some(schema) => InsertOpts::new().schema(schema),
