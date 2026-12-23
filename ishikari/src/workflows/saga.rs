@@ -28,10 +28,11 @@
 //! ```
 
 use super::error::{Error, Result};
-use super::step::{ErasedStep, StepStart};
+use super::step::ErasedStep;
+use super::store::{PlannedSagaStep, SagaPlan};
 use super::workflow::Workflow;
-use crate::dependencies::Dependencies;
-use crate::Worker;
+use crate::database::sealed::Store;
+use crate::{JobDatabase, Worker};
 use serde::Serialize;
 use std::fmt::Debug;
 use tracing::info;
@@ -109,7 +110,8 @@ impl SagaStepBuilder {
     /// Execute the saga.
     pub fn run<'c, A>(self, conn: A) -> futures::future::BoxFuture<'c, Result<Workflow>>
     where
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
+        A: sqlx::Acquire<'c> + Send + 'c,
+        A::Database: JobDatabase,
     {
         self.no_compensate().run(conn)
     }
@@ -133,7 +135,8 @@ impl SagaStepBuilder {
 ///    `compensation_failed` and the compensations before it still run. The saga ends
 ///    `compensated` when every compensation completed, `failed` when one didn't. Retrying a
 ///    failed compensation ([`crate::Postgres::retry_job`]) resumes the rollback.
-/// 5. Cancelling a saga ([`crate::Postgres::cancel_saga`]) rolls it back as a failed step does,
+/// 5. Cancelling a saga ([`crate::Postgres::cancel_saga`], and `Sqlite::cancel_saga` with the
+///    `sqlite` feature) rolls it back as a failed step does,
 ///    after letting a running step finish (and undoing it if it completed). Cancelling one of
 ///    its jobs ([`crate::Postgres::cancel_job`]) fails that step.
 ///
@@ -226,7 +229,12 @@ impl Saga {
     /// Execute the saga.
     ///
     /// This creates a workflow, inserts all forward jobs with dependencies,
-    /// and records compensation jobs for potential rollback.
+    /// and records compensation jobs for potential rollback, on `conn` (a connection, pool or
+    /// the caller's transaction) of Postgres or, with the `sqlite` feature, SQLite (which has no
+    /// [schemas](Saga::schema): one set is an error). On SQLite, a transaction of the caller's
+    /// that reads before this writes should begin with `BEGIN IMMEDIATE`
+    /// (`pool.begin_with("BEGIN IMMEDIATE")`): a deferred one fails with "database is locked"
+    /// when another connection wrote since it read.
     ///
     /// The first step starts immediately. Each subsequent step waits for
     /// the previous to complete. If any step fails, the completed steps'
@@ -237,16 +245,25 @@ impl Saga {
     /// Returns the created workflow on success.
     pub fn run<'c, A>(self, conn: A) -> futures::future::BoxFuture<'c, Result<Workflow>>
     where
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
+        A: sqlx::Acquire<'c> + Send + 'c,
+        A::Database: JobDatabase,
     {
-        // Boxed so it can be awaited inside a worker's `perform` (a Send future).
-        Box::pin(self.insert(conn))
+        // Built first, so the future holds no job (a Send future, awaited inside a worker's
+        // `perform`).
+        let plan = self.plan();
+        Box::pin(async move {
+            let plan = plan?;
+            let (name, steps) = (plan.name.clone(), plan.steps.len());
+            let mut conn = conn.acquire().await?;
+            let workflow = <A::Database as Store>::insert_saga(&mut *conn, plan).await?;
+            info!(workflow_id = workflow.id, %name, steps, "inserted saga");
+            Ok(workflow)
+        })
     }
 
-    async fn insert<'c, A>(self, conn: A) -> Result<Workflow>
-    where
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
-    {
+    /// The saga to insert: each step's job and its compensation's, as rows. Steps are named by
+    /// position, from 1; a step's compensation is "compensate-{n}".
+    fn plan(self) -> Result<SagaPlan> {
         if self.steps.is_empty() {
             return Err(Error::InvalidWorkflowState {
                 id: 0,
@@ -254,134 +271,42 @@ impl Saga {
                 expected: "at least one step".to_string(),
             });
         }
-
-        let schema = self.schema.as_deref();
-        // One transaction (a savepoint inside the caller's): all of the saga, or none.
-        let mut conn = conn.acquire().await?;
-        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-
-        let workflow = Workflow::create(&mut *tx, &self.name, self.metadata, schema).await?;
-
-        info!(
-            workflow_id = workflow.id,
-            name = %self.name,
-            steps = self.steps.len(),
-            "starting saga"
-        );
-
-        // Each forward step waits for the one before it. Steps are named by position, from 1;
-        // a step's compensation is "compensate-{n}".
-        let mut prev_job_id: Option<i64> = None;
-        for (step_order, step) in self.steps.iter().enumerate() {
-            let start = if prev_job_id.is_some() {
-                StepStart::Waiting
-            } else {
-                StepStart::Ready
-            };
-            let name = (step_order + 1).to_string();
-            let forward_job = step
-                .forward
-                .insert_step(&mut tx, schema, workflow.id, &name, start)
-                .await?;
-            info!(
-                workflow_id = workflow.id,
-                job_id = forward_job.id,
-                step = step_order,
-                "inserted saga forward step"
-            );
-
-            if let Some(prev_id) = prev_job_id {
-                Dependencies::add(&mut *tx, forward_job.id, prev_id, schema).await?;
-            }
-
-            // The compensation waits, parked, until a rollback releases it.
-            let compensation_job_id = match &step.compensation {
-                Some(comp) => {
-                    let comp_job = comp
-                        .insert_step(
-                            &mut tx,
-                            schema,
-                            workflow.id,
-                            &format!("compensate-{name}"),
-                            StepStart::Compensation,
-                        )
-                        .await?;
-                    Some(comp_job.id)
-                }
-                None => None,
-            };
-
-            insert_saga_step(
-                &mut tx,
-                workflow.id,
-                forward_job.id,
-                compensation_job_id,
-                step_order as i32,
-                schema,
-            )
-            .await?;
-
-            prev_job_id = Some(forward_job.id);
-        }
-
-        tx.commit().await?;
-        Ok(workflow)
+        let steps = self
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(i, step)| {
+                let name = (i + 1).to_string();
+                Ok(PlannedSagaStep {
+                    forward: step.forward.step_row(&name)?,
+                    compensation: step
+                        .compensation
+                        .as_ref()
+                        .map(|c| c.step_row(&format!("compensate-{name}")))
+                        .transpose()?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(SagaPlan {
+            name: self.name,
+            metadata: self.metadata,
+            schema: self.schema,
+            steps,
+        })
     }
-}
-
-/// Insert a saga step record.
-async fn insert_saga_step(
-    pool: &mut sqlx::PgConnection,
-    workflow_id: i64,
-    job_id: i64,
-    compensation_job_id: Option<i64>,
-    step_order: i32,
-    schema: Option<&str>,
-) -> Result<()> {
-    let table = match schema {
-        Some(s) => format!("{}.ishikari_saga_steps", s),
-        None => "ishikari_saga_steps".to_string(),
-    };
-
-    let query = format!(
-        r#"
-        INSERT INTO {} (workflow_id, job_id, compensation_job_id, step_order, state)
-        VALUES ($1, $2, $3, $4, 'pending')
-        "#,
-        table
-    );
-
-    sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
-        .bind(workflow_id)
-        .bind(job_id)
-        .bind(compensation_job_id)
-        .bind(step_order)
-        .execute(pool)
-        .await?;
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Job;
     use serde_json::json;
 
     // Dummy job for testing - only implements ErasedJob directly
     #[derive(Debug, Clone)]
     struct DummyJob;
 
-    #[async_trait::async_trait]
     impl ErasedStep for DummyJob {
-        async fn insert_step(
-            &self,
-            _conn: &mut sqlx::PgConnection,
-            _schema: Option<&str>,
-            _workflow_id: i64,
-            _name: &str,
-            _start: StepStart,
-        ) -> std::result::Result<Job, sqlx::Error> {
+        fn step_row(&self, _name: &str) -> std::result::Result<crate::insert::Row, sqlx::Error> {
             unimplemented!("DummyJob is only for validation tests")
         }
     }

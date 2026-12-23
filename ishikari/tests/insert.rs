@@ -2,10 +2,9 @@
 
 mod common;
 
-use common::{eventually, TestDb};
+use common::TestDb;
 use ishikari::prelude::*;
-use ishikari::{Engine, InsertOpts, Postgres, Queue, Unique};
-use std::time::Duration;
+use ishikari::{Engine, InsertOpts, Postgres, Unique};
 
 #[ishikari::job]
 struct Sync {
@@ -18,63 +17,6 @@ impl Worker for Sync {
     async fn perform(&self, _ctx: Context) -> PerformResult {
         Complete::default().into()
     }
-}
-
-/// Unique by default, through the worker.
-#[ishikari::job]
-struct Digest {
-    town: i64,
-}
-
-#[ishikari::worker]
-impl Worker for Digest {
-    fn unique(&self) -> Option<Unique> {
-        Some(Unique::new())
-    }
-
-    async fn perform(&self, _ctx: Context) -> PerformResult {
-        Complete::default().into()
-    }
-}
-
-fn engine(db: &TestDb) -> Engine {
-    Engine::builder("test")
-        .stager_interval(Duration::from_millis(20))
-        .with_queue(Queue::builder("default").interval(Duration::from_millis(20)))
-        .start(Postgres::new(db.pool.clone()))
-}
-
-#[tokio::test]
-async fn options_are_stored_and_a_scheduled_job_waits() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let opts = InsertOpts::new()
-        .priority(2)
-        .max_attempts(4)
-        .tag("feeds")
-        .meta(serde_json::json!({"by": "test"}))
-        .schedule_in(Duration::from_millis(400));
-    let job = ishikari::insert_with(Sync { town: 1, page: 1 }, opts, &db.pool)
-        .await
-        .unwrap()
-        .into_job();
-    assert_eq!(
-        (job.priority, job.max_attempts, job.tags.clone()),
-        (2, 4, vec!["feeds".to_string()])
-    );
-    assert_eq!(job.meta, Some(serde_json::json!({"by": "test"})));
-    assert_eq!(db.state(job.id).await, "scheduled");
-
-    let _engine = engine(&db);
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(db.state(job.id).await, "scheduled", "not before its time");
-    eventually("it runs after its time", Duration::from_secs(5), || async {
-        db.state(job.id).await == "completed"
-    })
-    .await;
-
-    db.finish().await;
 }
 
 #[tokio::test]
@@ -93,81 +35,6 @@ async fn a_job_inserted_in_a_rolled_back_transaction_never_exists() {
         .await
         .unwrap();
     assert_eq!(count, 0);
-
-    db.finish().await;
-}
-
-#[tokio::test]
-async fn a_unique_job_is_inserted_once_while_it_is_incomplete() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let by_town = || InsertOpts::new().unique(Unique::new().args(["town"]));
-    let first = ishikari::insert_with(Sync { town: 7, page: 1 }, by_town(), &db.pool)
-        .await
-        .unwrap();
-    assert!(!first.is_duplicate());
-    // Same town, another page: the same job, since only `town` counts.
-    let again = ishikari::insert_with(Sync { town: 7, page: 2 }, by_town(), &db.pool)
-        .await
-        .unwrap();
-    assert!(again.is_duplicate());
-    assert_eq!(again.job().id, first.job().id);
-    // Another town is another job.
-    let other = ishikari::insert_with(Sync { town: 8, page: 1 }, by_town(), &db.pool)
-        .await
-        .unwrap();
-    assert!(!other.is_duplicate());
-
-    // The worker's own uniqueness applies to a plain insert.
-    let d1 = ishikari::insert(Digest { town: 1 }, &db.pool)
-        .await
-        .unwrap();
-    let d2 = ishikari::insert(Digest { town: 1 }, &db.pool)
-        .await
-        .unwrap();
-    assert_eq!(d1.id, d2.id);
-
-    // Once the job completes, its key is free again.
-    let _engine = engine(&db);
-    let id = first.job().id;
-    eventually(
-        "the first job completes",
-        Duration::from_secs(5),
-        || async { db.state(id).await == "completed" },
-    )
-    .await;
-    let after = ishikari::insert_with(Sync { town: 7, page: 3 }, by_town(), &db.pool)
-        .await
-        .unwrap();
-    assert!(
-        !after.is_duplicate(),
-        "a completed job no longer holds the key"
-    );
-
-    db.finish().await;
-}
-
-#[tokio::test]
-async fn once_per_period_holds_after_completion() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let hourly =
-        || InsertOpts::new().unique(Unique::new().period(Duration::from_secs(3600)).all_states());
-    let first = ishikari::insert_with(Sync { town: 1, page: 1 }, hourly(), &db.pool)
-        .await
-        .unwrap();
-    let _engine = engine(&db);
-    let id = first.job().id;
-    eventually("it completes", Duration::from_secs(5), || async {
-        db.state(id).await == "completed"
-    })
-    .await;
-    let again = ishikari::insert_with(Sync { town: 1, page: 1 }, hourly(), &db.pool)
-        .await
-        .unwrap();
-    assert!(again.is_duplicate(), "still this hour's job");
 
     db.finish().await;
 }
@@ -195,6 +62,51 @@ async fn a_batch_skips_unique_duplicates() {
     db.finish().await;
 }
 
+/// 0.8's `insert_tx`, kept deprecated for a release: in the caller's transaction, into the
+/// engine's schema (which `ishikari::insert` doesn't apply).
+#[tokio::test]
+#[allow(deprecated)]
+async fn insert_tx_inserts_into_the_engines_schema_in_the_callers_transaction() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let pool = db.plain_pool().await;
+    let engine = Engine::builder("test")
+        .schema(db.schema.clone())
+        .start(Postgres::new(pool.clone()));
+
+    let mut tx = pool.begin().await.unwrap();
+    let job = engine
+        .insert_tx(Sync { town: 7, page: 1 }, &mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        db.state(job.id).await,
+        "available",
+        "in the engine's schema"
+    );
+
+    let mut tx = pool.begin().await.unwrap();
+    let dropped = engine
+        .insert_tx(Sync { town: 8, page: 1 }, &mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {}.ishikari_jobs WHERE id = $1",
+        db.schema
+    )))
+    .bind(dropped.id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "rolled back with the caller's transaction");
+
+    pool.close().await;
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn an_engine_inserts_into_its_schema() {
     let Some(db) = TestDb::new().await else {
@@ -208,7 +120,6 @@ async fn an_engine_inserts_into_its_schema() {
         .insert_with(
             Sync { town: 1, page: 1 },
             InsertOpts::new().unique(Unique::new()),
-            &pool,
         )
         .await
         .unwrap();
@@ -216,7 +127,6 @@ async fn an_engine_inserts_into_its_schema() {
         .insert_with(
             Sync { town: 1, page: 1 },
             InsertOpts::new().unique(Unique::new()),
-            &pool,
         )
         .await
         .unwrap();

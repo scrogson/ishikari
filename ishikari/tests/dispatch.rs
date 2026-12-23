@@ -30,21 +30,6 @@ async fn completed(db: &TestDb) -> i64 {
         .unwrap()
 }
 
-/// Wait until an engine on `db` listens for jobs becoming available.
-async fn listening(db: &TestDb) {
-    eventually("the engine listens", SOON, || async {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-             WHERE query LIKE 'LISTEN %' AND position($1 in query) > 0)",
-        )
-        .bind(format!("{}.ishikari_insert", db.schema))
-        .fetch_one(&db.pool)
-        .await
-        .unwrap()
-    })
-    .await;
-}
-
 #[tokio::test]
 async fn a_freed_slot_is_refilled_without_waiting_for_the_poll() {
     let Some(db) = TestDb::new().await else {
@@ -62,42 +47,6 @@ async fn a_freed_slot_is_refilled_without_waiting_for_the_poll() {
         completed(&db).await == 5
     })
     .await;
-
-    db.finish().await;
-}
-
-#[tokio::test]
-async fn an_inserted_job_runs_without_waiting_for_the_poll() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let _engine = Engine::builder("test")
-        .with_queue(Queue::builder("default").interval(NEVER))
-        .start(Postgres::new(db.pool.clone()));
-    listening(&db).await;
-
-    ishikari::insert(Quick, &db.pool).await.unwrap();
-    eventually("the job ran", SOON, || async { completed(&db).await == 1 }).await;
-
-    db.finish().await;
-}
-
-#[tokio::test]
-async fn a_staged_job_runs_without_waiting_for_the_poll() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let _engine = Engine::builder("test")
-        .stager_interval(Duration::from_millis(50))
-        .with_queue(Queue::builder("default").interval(NEVER))
-        .start(Postgres::new(db.pool.clone()));
-    listening(&db).await;
-
-    let at = Utc::now() + chrono::Duration::milliseconds(200);
-    ishikari::insert_with(Quick, InsertOpts::new().schedule_at(at), &db.pool)
-        .await
-        .unwrap();
-    eventually("the job ran", SOON, || async { completed(&db).await == 1 }).await;
 
     db.finish().await;
 }

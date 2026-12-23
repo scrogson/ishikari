@@ -81,19 +81,44 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
   - `retry_job` and `cancel_job`;
   - pruning;
   - releasing unique keys.
+- **`database.rs`**: `JobDatabase`, sealed (`sqlx::Postgres`, `sqlx::Sqlite`): the database of
+  a caller's connection or transaction, which `insert*`, `Pipeline::run`, `Dag::run`,
+  `Saga::run` and `Workflow::progress` are generic over. Its crate-internal `Store` inserts job
+  rows, a workflow's `Plan` and a saga's `SagaPlan`, and reads progress; Postgres's impl is in
+  `workflows/store.rs`, SQLite's in `sqlite/workflows.rs` (sagas: `sqlite/sagas.rs`).
+- **`backend.rs`**: the `Backend` trait (`type Db: JobDatabase`): the statements the engine, queues, stager, rescuer and pruner run, plus the
+  Postgres-shaped services (`listen`, `start_resolver`, `run_crons`). Sealed. `Engine`, `Queue`
+  and `Stager` are plain types: they hold an `Arc<dyn Storage>`, `Storage` being the crate-internal,
+  object-safe form of `Backend` (`BoxFuture`s; every `Backend` is one), so a host has one `Engine`
+  whichever backend it starts. Database generics are only on what takes the caller's transaction
+  (`insert*`, workflow `run`); `Engine::insert`/`insert_with` insert on its own pool.
+- **`sqlite.rs`, `sqlite/schema.sql`** (feature `sqlite`): the second backend, for one host. Timestamps
+  are integer microseconds, arrays and objects JSON text, `ishikari_schema` keeps the Postgres
+  version the schema matches (`PRAGMA user_version` is the host's); waking queues watches `PRAGMA data_version`. The core job
+  statements, the engine's own crons (`cron::CronStore`) and `Crons` entries (`sqlite/crons.rs`;
+  each slot checked and inserted in one `BEGIN IMMEDIATE` transaction).
+  `sqlite/workflows.rs`: pipelines and DAGs (a step's end releases, cancels or revives the
+  steps waiting for it, and finishes its workflow, in the `BEGIN IMMEDIATE` transaction that
+  writes it) and the resolver's sweep. `sqlite/sagas.rs`: sagas, moved on and rolled back in
+  that same transaction (Postgres's `saga.rs`, statement for statement), swept by the resolver,
+  and `Sqlite::cancel_saga`. Definition runs and secrets stay Postgres-only (their types take
+  Postgres connections). Multi-statement writes, and claims, use
+  `Sqlite::write_tx`. `ishikari/tests/backends.rs` runs each scenario on every backend.
 - **`queue.rs`**: a loop per queue, claiming on each poll, when the engine's listener wakes it, and
   as slots free up while jobs wait. It tracks running jobs in a `JoinSet` (which bounds
   concurrency) and drains on stop. Each run's `CancellationToken` (`cancellation.rs`, in its
   `Context`) is cancelled when its job moves on (checked each interval), at its timeout and on
   shutdown, where a run that then fails is given back.
 - **`insert.rs`**: `insert`, `insert_with`, `insert_all`, `InsertOpts`, `Unique`, `Inserted`.
-- **`cron.rs`**: `Cron` entries, inserted once per slot through a unique key. `Crons` keeps entries
-  in `ishikari_crons` (`CronEntry` to put, `StoredCron` read back), put, paused and deleted while
-  engines run (`*_in` in the caller's transaction): each cron check (`Checks`) reads them again and
-  runs them beside the engine's own, none before its `updated_at`, each slot inserted under a shared
-  lock on its row (`SKIP LOCKED`: a row a transaction holds waits for the next check) so no slot
-  follows a delete or pause; while they can't be read, those read last are tried. `CatchUp` picks
-  which missed slots are inserted: for an entry the node hadn't read (put, changed or resumed),
+- **`cron.rs`**: `Cron` entries, inserted once per slot through a unique key. `Crons`
+  (`Crons::new(pg_pool)`, or `Crons::of(&backend)`; its pool erased, its statements in
+  `database::sealed::Store`) keeps entries in `ishikari_crons` (`CronEntry` to put, `StoredCron`
+  read back), put, paused and deleted while engines run (`*_in` in the caller's transaction):
+  each cron check (`Checks`) reads them again and runs them beside the engine's own, none
+  before its `updated_at`, each slot inserted under a shared lock on its row (`SKIP LOCKED`: a
+  row a transaction holds waits for the next check) so no slot follows a delete or pause;
+  while they can't be read, those read last are tried. `CatchUp` picks which missed slots are
+  inserted: for an entry the node hadn't read (put, changed or resumed),
   those due by its first check or its last that failed to read them, whenever the entry
   committed (a slot due after that check is on time, even for an entry committed late). A slot it
   couldn't insert is owed, and tried again. One named as an engine's own is ignored.
@@ -102,9 +127,12 @@ A workspace of four crates, and `ishikari-wasm` in a workspace of its own:
 - **`migrations.rs`, `../migrations/v0N.sql`**: the versioned schema SQL; the CLI writes it into
   hosts' migrations.
 - **`workflows/`**:
-  - `Pipeline`, `Dag`, `Saga`, sharing `step.rs` to insert steps (`pending` when they have
-    upstreams; saga compensations parked `pending` until their rollback releases them);
-  - `Workflow::progress`.
+  - `Pipeline`, `Dag`, `Saga`, sharing `step.rs`, where a step gives its job as a row (`pending`
+    when it has upstreams; saga compensations parked `pending` until their rollback releases
+    them);
+  - `Workflow::progress`;
+  - `store.rs`: the `Plan` a workflow is inserted from (the steps' rows and upstreams), and
+    Postgres's `JobDatabase` statements (a saga's `SagaPlan` too).
 - **`dependencies/`**: dependency rows and the `DependencyResolver`, a safety-net sweep for
   workflows, sagas and definition runs a job left behind (one rescued and discarded).
 - **`execution/`**: workflow definitions run by the admin (YAML/JSON node graphs): `NodeTypes`

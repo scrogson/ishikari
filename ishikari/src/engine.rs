@@ -1,10 +1,14 @@
 mod postgres;
 
+#[cfg(feature = "sqlite")]
+pub(crate) use postgres::error_record;
 pub(crate) use postgres::qualified;
 pub use postgres::{ErrorKind, PausedQueue, Postgres};
 
+use crate::backend::Storage;
+use crate::insert::Row;
 use crate::queue::{extract_panic_message, QueueBuilder, QueueStop, RESTART_AFTER};
-use crate::{Cron, InsertOpts, Inserted, Job, Stager, State, Worker};
+use crate::{Backend, Cron, InsertOpts, Inserted, Job, Stager, State, Worker};
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use serde::Serialize;
@@ -241,7 +245,7 @@ impl EngineBuilder {
     /// it.
     ///
     /// Turn it off where `LISTEN` doesn't work, such as through PgBouncer in transaction mode;
-    /// queues then find jobs by polling alone (see [`QueueBuilder::interval`]).
+    /// queues then find jobs by polling alone (see [`QueueBuilder::interval`](crate::QueueBuilder::interval)).
     pub fn listen(mut self, listen: bool) -> Self {
         self.listen = listen;
         self
@@ -258,8 +262,8 @@ impl EngineBuilder {
     /// Each of its background tasks (the queues, heartbeat, stager, rescuer, resolver, cron,
     /// pruner and listener) is restarted if it panics, after a backoff, and the panic is logged
     /// at error.
-    pub fn start(self, storage: Postgres) -> Engine {
-        let storage = Arc::new(match self.schema {
+    pub fn start<B: Backend>(self, storage: B) -> Engine {
+        let storage: Arc<dyn Storage> = Arc::new(match self.schema {
             Some(schema) => storage.with_schema(schema),
             None => storage,
         });
@@ -285,14 +289,9 @@ impl EngineBuilder {
             rescuer(s.clone(), every, node_timeout, unowned_after)
         }));
 
-        let (pool, every) = (storage.pool.clone(), self.resolver_interval);
-        let schema = storage.schema().map(str::to_string);
+        let (s, every) = (storage.clone(), self.resolver_interval);
         tasks.push(spawn_supervised("dependency resolver", move || {
-            let mut resolver = crate::dependencies::DependencyResolver::new(pool.clone(), every);
-            if let Some(schema) = &schema {
-                resolver = resolver.schema(schema);
-            }
-            spawned(resolver.start())
+            spawned(s.start_resolver(every))
         }));
 
         if let Some(after) = self.prune_after {
@@ -310,14 +309,14 @@ impl EngineBuilder {
         let (s, crons) = (storage.clone(), Arc::new(self.crons));
         let (every, catch_up) = (self.cron_interval, self.cron_catch_up);
         tasks.push(spawn_supervised("cron", move || {
-            cron_task(s.clone(), crons.clone(), every, catch_up)
+            s.clone().run_crons(crons.clone(), every, catch_up)
         }));
 
         let stager_interval = self.stager_interval.unwrap_or(Duration::from_secs(1));
         let stager_limit = self.stager_limit.unwrap_or(100);
         let s = storage.clone();
         tasks.push(spawn_supervised("stager", move || {
-            spawned(Stager::new(s.clone(), stager_interval, stager_limit).start())
+            spawned(Stager::on(s.clone(), stager_interval, stager_limit).start())
         }));
 
         let wakes: HashMap<String, Arc<Notify>> = self
@@ -328,7 +327,7 @@ impl EngineBuilder {
         if self.listen && !wakes.is_empty() {
             let (s, wakes) = (storage.clone(), wakes.clone());
             tasks.push(spawn_supervised("listener", move || {
-                listener(s.clone(), wakes.clone())
+                s.clone().listen(wakes.clone())
             }));
         }
 
@@ -377,7 +376,7 @@ impl EngineBuilder {
 pub struct Engine {
     name: EngineName,
     node: Arc<str>,
-    storage: Arc<Postgres>,
+    storage: Arc<dyn Storage>,
     /// The background tasks, each supervised.
     tasks: Vec<JoinHandle<()>>,
     queues: Vec<JoinHandle<QueueStop>>,
@@ -476,7 +475,12 @@ impl Engine {
         &self,
         id: i64,
     ) -> Result<Option<T>, sqlx::Error> {
-        self.storage.job_output(id).await
+        self.storage
+            .job_output_value(id)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))
     }
 
     /// Cancel a job and what depends on it; see [`Postgres::cancel_job`].
@@ -500,42 +504,60 @@ impl Engine {
         &self.node
     }
 
-    /// The engine's storage.
-    pub fn storage(&self) -> &Postgres {
-        &self.storage
+    /// The queues that are paused, on this engine's storage.
+    pub async fn paused_queues(&self) -> Result<Vec<PausedQueue>, sqlx::Error> {
+        self.storage.paused_queues().await
     }
 
-    /// Insert a job into this engine's schema.
-    pub fn insert<J>(&self, job: J) -> BoxFuture<'_, Result<Job, sqlx::Error>>
+    /// Insert a job on this engine's storage (its schema, on Postgres).
+    ///
+    /// To insert a job in your own transaction, so it exists only if the transaction commits,
+    /// use [`insert`](crate::insert) or [`insert_with`](crate::insert_with) with the
+    /// transaction: those insert into the transaction's database.
+    pub fn insert<J>(&self, job: J) -> BoxFuture<'static, Result<Job, sqlx::Error>>
     where
         J: Debug + Serialize + Worker + Send + Sync + 'static,
     {
-        self.insert_tx(job, &*self.storage.pool)
-    }
-
-    /// Insert a job into this engine's schema on the given connection, for example inside the
-    /// caller's transaction (`&mut *tx`).
-    pub fn insert_tx<'c, J, A>(&self, job: J, conn: A) -> BoxFuture<'c, Result<Job, sqlx::Error>>
-    where
-        J: Debug + Serialize + Worker + Send + Sync + 'static,
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
-    {
-        let inserted = self.insert_with(job, InsertOpts::new(), conn);
+        let inserted = self.insert_with(job, InsertOpts::new());
         Box::pin(async move { inserted.await.map(Inserted::into_job) })
     }
 
-    /// Insert a job with options into this engine's schema (unless the options name another).
-    pub fn insert_with<'c, J, A>(
+    /// Insert a job in the caller's Postgres transaction (`&mut *tx`), into this engine's schema,
+    /// as 0.8 did.
+    #[deprecated(
+        since = "0.9.0",
+        note = "use `ishikari::insert_with(job, InsertOpts::new().schema(..), &mut *tx)` and \
+                `.into_job()`, naming the engine's schema (`ishikari::insert` doesn't apply it, and \
+                a job outside it never runs); for an engine with no schema, `ishikari::insert`"
+    )]
+    pub fn insert_tx<'c, J, A>(&self, job: J, conn: A) -> BoxFuture<'c, Result<Job, sqlx::Error>>
+    where
+        J: Debug + Serialize + Worker + Send + Sync + 'static,
+        // Postgres only, as in 0.8: a connection to another database than the engine's would
+        // put the job where it never runs.
+        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
+    {
+        let opts = match self.storage.schema() {
+            Some(schema) => InsertOpts::new().schema(schema),
+            None => InsertOpts::new(),
+        };
+        let inserted = crate::insert_with(job, opts, conn);
+        Box::pin(async move { inserted.await.map(Inserted::into_job) })
+    }
+
+    /// Insert a job with options on this engine's storage (its schema, unless the options name
+    /// another). SQLite has no schemas: there, options that name one are refused.
+    pub fn insert_with<J>(
         &self,
         job: J,
         opts: InsertOpts,
-        conn: A,
-    ) -> BoxFuture<'c, Result<Inserted, sqlx::Error>>
+    ) -> BoxFuture<'static, Result<Inserted, sqlx::Error>>
     where
         J: Debug + Serialize + Worker + Send + Sync + 'static,
-        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send + 'c,
     {
-        crate::insert_with(job, opts.schema_or(self.storage.schema()), conn)
+        // The future owns its storage, so it needn't borrow the engine.
+        let (row, storage) = (Row::new(&job, &opts), self.storage.clone());
+        Box::pin(async move { storage.insert_row(row?, opts.schema).await })
     }
 }
 
@@ -625,7 +647,7 @@ pub(crate) fn default_node_name(engine: &str) -> String {
 
 /// Keep this node's row fresh so its running jobs aren't taken for lost.
 pub(crate) async fn heartbeat(
-    storage: Arc<Postgres>,
+    storage: Arc<dyn Storage>,
     node: Arc<str>,
     queues: Vec<String>,
     every: Duration,
@@ -643,7 +665,7 @@ pub(crate) async fn heartbeat(
 /// job's queue whenever a job is inserted available or becomes available (staged, released by
 /// its upstreams, retried, given back). Notifications sent while the connection was down are
 /// lost, so every queue is woken on (re)connecting; polling covers the rest.
-async fn listener(storage: Arc<Postgres>, wakes: HashMap<String, Arc<Notify>>) {
+pub(crate) async fn listener(storage: Arc<Postgres>, wakes: HashMap<String, Arc<Notify>>) {
     let wake_all = move |wakes: &HashMap<String, Arc<Notify>>| {
         wakes.values().for_each(|wake| wake.notify_one());
     };
@@ -706,7 +728,7 @@ fn queue_of(payload: &str) -> Option<String> {
 
 /// Give back jobs whose node stopped heartbeating.
 async fn rescuer(
-    storage: Arc<Postgres>,
+    storage: Arc<dyn Storage>,
     every: Duration,
     node_timeout: Duration,
     unowned_after: Duration,
@@ -729,24 +751,24 @@ async fn rescuer(
 /// starting `catch_up` in the past. Each entry goes on from its last slot that is in, never
 /// further back than `catch_up`: older slots' jobs may have been pruned, and inserting them again
 /// would run them twice.
-async fn cron_task(
-    storage: Arc<Postgres>,
+pub(crate) async fn cron_task<S: crate::cron::CronStore>(
+    storage: Arc<S>,
     crons: Arc<Vec<Cron>>,
     every: Duration,
     catch_up: Duration,
 ) {
     let catch_up = chrono::Duration::from_std(catch_up).unwrap_or_default();
-    let mut checks = crate::cron::Checks::new(crons.to_vec(), &storage);
+    let mut checks = crate::cron::Checks::new(crons.to_vec());
     let mut interval = tokio::time::interval(every);
     loop {
         interval.tick().await;
         let now = chrono::Utc::now();
-        checks.run(&storage, now - catch_up, now).await;
+        checks.run(&*storage, now - catch_up, now).await;
     }
 }
 
 /// Delete old finished jobs, 1,000 at a time, until none are left, then wait for the next tick.
-async fn pruner(storage: Arc<Postgres>, after: Duration, every: Duration) {
+async fn pruner(storage: Arc<dyn Storage>, after: Duration, every: Duration) {
     let mut interval = tokio::time::interval(every);
     loop {
         interval.tick().await;

@@ -349,10 +349,14 @@ impl Postgres {
             .bind(workflow_id)
             .execute(&mut *tx)
             .await?;
+            // A saga is completed by `advance_saga`, which settles its steps first: with no
+            // compensations, all its jobs are steps, and this would complete it too early.
+            let steps = self.name("ishikari_saga_steps");
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {workflows} SET state = 'completed', completed_at = now() \
                  WHERE id = $1 AND state = 'running' \
-                   AND NOT EXISTS (SELECT 1 FROM {jobs} WHERE workflow_id = $1 AND state <> 'completed')"
+                   AND NOT EXISTS (SELECT 1 FROM {jobs} WHERE workflow_id = $1 AND state <> 'completed') \
+                   AND NOT EXISTS (SELECT 1 FROM {steps} WHERE workflow_id = $1)"
             )))
             .bind(workflow_id)
             .execute(&mut *tx)
@@ -565,15 +569,8 @@ impl Postgres {
         &self,
         id: i64,
     ) -> Result<Option<T>, sqlx::Error> {
-        let jobs = self.name("ishikari_jobs");
-        let output: Option<Option<serde_json::Value>> = sqlx::query_scalar(sqlx::AssertSqlSafe(
-            format!("SELECT output FROM {jobs} WHERE id = $1"),
-        ))
-        .bind(id)
-        .fetch_optional(&*self.pool)
-        .await?;
-        output
-            .flatten()
+        crate::Backend::job_output_value(self, id)
+            .await?
             .map(serde_json::from_value)
             .transpose()
             .map_err(|e| sqlx::Error::Decode(Box::new(e)))
@@ -983,5 +980,146 @@ pub(crate) fn qualified(schema: Option<&str>, name: &str) -> String {
     match schema {
         Some(schema) => format!("{schema}.{name}"),
         None => name.to_string(),
+    }
+}
+
+impl crate::Backend for Postgres {
+    type Db = sqlx::Postgres;
+
+    fn schema(&self) -> Option<&str> {
+        Postgres::schema(self)
+    }
+
+    fn pool(&self) -> &sqlx::PgPool {
+        Postgres::pool(self)
+    }
+
+    fn with_schema(self, schema: String) -> Self {
+        Postgres::with_schema(self, schema)
+    }
+
+    async fn claim(&self, queue: &str, node: &str, limit: i32) -> Result<Vec<Job>, sqlx::Error> {
+        Postgres::claim(self, queue, node, limit).await
+    }
+
+    async fn complete(
+        &self,
+        job: &Job,
+        output: Option<&serde_json::Value>,
+    ) -> Result<bool, sqlx::Error> {
+        Postgres::complete(self, job, output).await
+    }
+
+    async fn error(
+        &self,
+        job: &Job,
+        kind: ErrorKind,
+        error: &str,
+        retry_at: DateTime<Utc>,
+    ) -> Result<bool, sqlx::Error> {
+        Postgres::error(self, job, kind, error, retry_at).await
+    }
+
+    async fn cancel(&self, job: &Job, reason: Option<&str>) -> Result<bool, sqlx::Error> {
+        Postgres::cancel(self, job, reason).await
+    }
+
+    async fn snooze(&self, job: &Job, seconds: u64) -> Result<bool, sqlx::Error> {
+        Postgres::snooze(self, job, seconds).await
+    }
+
+    async fn prune(
+        &self,
+        older_than: std::time::Duration,
+        limit: i64,
+    ) -> Result<usize, sqlx::Error> {
+        Postgres::prune(self, older_than, limit).await
+    }
+
+    async fn stage(&self, limit: i32) -> Result<usize, sqlx::Error> {
+        Postgres::stage(self, limit).await
+    }
+
+    async fn retry_job(&self, id: i64) -> Result<bool, sqlx::Error> {
+        Postgres::retry_job(self, id).await
+    }
+
+    async fn job(&self, id: i64) -> Result<Option<Job>, sqlx::Error> {
+        Postgres::job(self, id).await
+    }
+
+    async fn job_output_value(&self, id: i64) -> Result<Option<serde_json::Value>, sqlx::Error> {
+        let jobs = self.name("ishikari_jobs");
+        let output: Option<Option<serde_json::Value>> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            format!("SELECT output FROM {jobs} WHERE id = $1"),
+        ))
+        .bind(id)
+        .fetch_optional(&*self.pool)
+        .await?;
+        Ok(output.flatten())
+    }
+
+    async fn cancel_job(&self, id: i64, reason: Option<&str>) -> Result<bool, sqlx::Error> {
+        Postgres::cancel_job(self, id, reason).await
+    }
+
+    async fn pause_queue(&self, queue: &str) -> Result<bool, sqlx::Error> {
+        Postgres::pause_queue(self, queue).await
+    }
+
+    async fn resume_queue(&self, queue: &str) -> Result<bool, sqlx::Error> {
+        Postgres::resume_queue(self, queue).await
+    }
+
+    async fn paused_queues(&self) -> Result<Vec<PausedQueue>, sqlx::Error> {
+        Postgres::paused_queues(self).await
+    }
+
+    async fn heartbeat(&self, node: &str, queues: &[String]) -> Result<(), sqlx::Error> {
+        Postgres::heartbeat(self, node, queues).await
+    }
+
+    async fn give_back(&self, jobs: &[(i64, i64)]) -> Result<usize, sqlx::Error> {
+        Postgres::give_back(self, jobs).await
+    }
+
+    async fn moved_on(&self, jobs: &[(i64, i64)]) -> Result<Vec<(i64, i64, bool)>, sqlx::Error> {
+        Postgres::moved_on(self, jobs).await
+    }
+
+    async fn forget_node(&self, node: &str) -> Result<(), sqlx::Error> {
+        Postgres::forget_node(self, node).await
+    }
+
+    async fn rescue(
+        &self,
+        node_timeout: std::time::Duration,
+        unowned_after: std::time::Duration,
+    ) -> Result<Vec<(i64, String)>, sqlx::Error> {
+        Postgres::rescue(self, node_timeout, unowned_after).await
+    }
+
+    async fn listen(
+        self: Arc<Self>,
+        wakes: std::collections::HashMap<String, Arc<tokio::sync::Notify>>,
+    ) {
+        crate::engine::listener(self, wakes).await
+    }
+
+    fn start_resolver(&self, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
+        let mut resolver = crate::dependencies::DependencyResolver::new(self.pool.clone(), every);
+        if let Some(schema) = &self.schema {
+            resolver = resolver.schema(schema);
+        }
+        resolver.start()
+    }
+
+    async fn run_crons(
+        self: Arc<Self>,
+        crons: Arc<Vec<crate::Cron>>,
+        every: std::time::Duration,
+        catch_up: std::time::Duration,
+    ) {
+        crate::engine::cron_task(self, crons, every, catch_up).await
     }
 }

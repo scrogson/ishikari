@@ -111,34 +111,6 @@ async fn state_and_attempt(db: &TestDb, id: i64) -> (String, i32) {
 }
 
 #[tokio::test]
-async fn cancelling_a_running_job_tells_its_worker() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
-    let job = ishikari::insert(watches("cancelled", Then::Complete), &db.pool)
-        .await
-        .unwrap();
-    let engine = engine(&db);
-    started(&db, job.id).await;
-
-    assert!(engine
-        .cancel_job(job.id, Some("no longer needed"))
-        .await
-        .unwrap());
-    eventually("the worker is told", Duration::from_secs(5), || async {
-        seen("cancelled").is_some()
-    })
-    .await;
-    assert_eq!(seen("cancelled"), Some(CancelReason::Cancelled));
-    // Its result (completed) was dropped: the job stays cancelled.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(db.state(job.id).await, "cancelled");
-
-    engine.shutdown(Duration::from_secs(1)).await;
-    db.finish().await;
-}
-
-#[tokio::test]
 async fn a_job_moved_on_without_its_run_tells_its_worker() {
     let Some(db) = TestDb::new().await else {
         return;

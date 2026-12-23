@@ -8,6 +8,12 @@ license = "MIT"
 repository = "https://github.com/scrogson/ishikari"
 authors = ["Sonny Scroggin <sonny@scrogg.in>"]
 
+[features]
+# The SQLite backend: one host, many processes sharing a file. See `ishikari::Sqlite`.
+# libsqlite3-sys is named only to keep its bundled SQLite at 3.54 or later (RUSTSEC-2026-0459):
+# sqlx 0.9.1 accepts the older ones.
+sqlite = ["sqlx/sqlite", "dep:libsqlite3-sys"]
+
 [dependencies]
 anyhow = "1.0.75"
 async-trait = "0.1.74"
@@ -23,7 +29,7 @@ rand = "0.8.5"
 regex = "1.10"
 serde = { version = "1.0.193", features = ["derive"] }
 serde_json = "1.0.108"
-sqlx = { version = "0.9", default-features = false, features = [
+sqlx = { version = "0.9.1", default-features = false, features = [
     "postgres",
     "macros",
     "migrate",
@@ -33,6 +39,8 @@ sqlx = { version = "0.9", default-features = false, features = [
     "json",
     "uuid",
 ] }
+# Only through the `sqlite` feature, for the floor above.
+libsqlite3-sys = { version = ">=0.39.1, <0.41", optional = true }
 thiserror = "2.0"
 tokio = { version = "1.41", features = ["macros", "rt", "sync", "time"] }
 tokio-util = "0.7.20"

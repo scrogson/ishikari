@@ -26,34 +26,75 @@
 //!
 //! Entries kept in the database, put and deleted while engines run, are [`Crons`].
 
+use crate::database::sealed::Store;
 use crate::insert::{insert_row, Row};
-use crate::{engine::qualified, InsertOpts, Inserted, Postgres, Unique, Worker};
+use crate::{
+    engine::qualified, Backend, InsertOpts, Inserted, JobDatabase, Postgres, Unique, Worker,
+};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
+use futures::future::BoxFuture;
 use serde::Serialize;
+use sqlx::Acquire;
 use sqlx::{PgConnection, PgPool};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::future::Future;
-use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 
-type InsertFn = Arc<
-    dyn Fn(
-            Arc<Postgres>,
-            InsertOpts,
-        ) -> Pin<Box<dyn Future<Output = Result<Inserted, sqlx::Error>> + Send>>
-        + Send
-        + Sync,
->;
+/// Makes an engine entry's job and serializes it as a row, which any backend can insert.
+type InsertFn = Arc<dyn Fn(&InsertOpts) -> Result<Row, sqlx::Error> + Send + Sync>;
+
+/// What the cron task needs of a backend: to insert an engine entry's job, and to read and insert
+/// the entries kept in the database.
+pub(crate) trait CronStore: Send + Sync + 'static {
+    /// Insert an engine entry's slot job.
+    fn insert_cron_row(
+        &self,
+        row: Row,
+    ) -> impl Future<Output = Result<Inserted, sqlx::Error>> + Send;
+
+    /// The entries kept in the database.
+    fn read_stored_crons(
+        &self,
+    ) -> impl Future<Output = Result<Vec<Result<StoredCron, UnreadableCron>>, sqlx::Error>> + Send;
+
+    /// Insert a stored entry's slot job; `None` when the entry is no longer as it was read.
+    fn insert_stored_slot(
+        &self,
+        cron: &StoredCron,
+        slot: DateTime<Utc>,
+    ) -> impl Future<Output = Result<Option<Inserted>, sqlx::Error>> + Send;
+}
+
+impl CronStore for Postgres {
+    async fn insert_cron_row(&self, row: Row) -> Result<Inserted, sqlx::Error> {
+        let mut conn = self.pool.acquire().await?;
+        insert_row(&mut conn, self.schema(), &row, None).await
+    }
+
+    async fn read_stored_crons(
+        &self,
+    ) -> Result<Vec<Result<StoredCron, UnreadableCron>>, sqlx::Error> {
+        Crons::of(self).read(Filter::All).await
+    }
+
+    async fn insert_stored_slot(
+        &self,
+        cron: &StoredCron,
+        slot: DateTime<Utc>,
+    ) -> Result<Option<Inserted>, sqlx::Error> {
+        cron.insert_slot(self, slot).await
+    }
+}
 
 /// A cron pattern, read in a timezone.
 #[derive(Clone)]
-struct Schedule {
-    pattern: String,
+pub(crate) struct Schedule {
+    pub(crate) pattern: String,
     cron: croner::Cron,
-    timezone: Tz,
+    pub(crate) timezone: Tz,
 }
 
 impl Schedule {
@@ -218,13 +259,7 @@ impl Cron {
     {
         let schedule = Schedule::parse(pattern)?;
         let make = Arc::new(make);
-        let insert: InsertFn = Arc::new(move |storage: Arc<Postgres>, opts: InsertOpts| {
-            let job = make();
-            Box::pin(async move {
-                let opts = opts.schema_or(storage.schema());
-                crate::insert_with(job, opts, &*storage.pool).await
-            })
-        });
+        let insert: InsertFn = Arc::new(move |opts: &InsertOpts| Row::new(&make(), opts));
         Ok(Cron {
             name: name.into(),
             schedule,
@@ -262,7 +297,17 @@ impl Cron {
         storage: Arc<Postgres>,
         slot: DateTime<Utc>,
     ) -> Result<Inserted, sqlx::Error> {
-        (self.insert)(storage, slot_opts(&self.name, slot)).await
+        self.insert_slot_in(&*storage, slot).await
+    }
+
+    /// [`insert_slot`](Cron::insert_slot) on any backend.
+    async fn insert_slot_in<S: CronStore>(
+        &self,
+        storage: &S,
+        slot: DateTime<Utc>,
+    ) -> Result<Inserted, sqlx::Error> {
+        let row = (self.insert)(&slot_opts(&self.name, slot))?;
+        storage.insert_cron_row(row).await
     }
 }
 
@@ -270,15 +315,15 @@ impl Cron {
 /// schedule by every engine on the database until it's deleted.
 #[derive(Clone)]
 pub struct CronEntry {
-    name: String,
-    schedule: Schedule,
-    worker: &'static str,
-    args: serde_json::Value,
-    queue: String,
-    priority: i32,
-    max_attempts: i32,
-    tags: Vec<String>,
-    catch_up: CatchUp,
+    pub(crate) name: String,
+    pub(crate) schedule: Schedule,
+    pub(crate) worker: &'static str,
+    pub(crate) args: serde_json::Value,
+    pub(crate) queue: String,
+    pub(crate) priority: i32,
+    pub(crate) max_attempts: i32,
+    pub(crate) tags: Vec<String>,
+    pub(crate) catch_up: CatchUp,
 }
 
 impl Debug for CronEntry {
@@ -515,39 +560,43 @@ impl StoredCron {
         if current.is_none() {
             return Ok(None);
         }
+        let inserted = insert_row(&mut tx, schema, &self.slot_row(slot), None).await?;
+        tx.commit().await?;
+        Ok(Some(inserted))
+    }
+
+    /// The job of `slot`, as a row any backend inserts.
+    pub(crate) fn slot_row(&self, slot: DateTime<Utc>) -> Row {
         let mut opts = slot_opts(&self.name, slot).priority(self.priority);
         for tag in &self.tags {
             opts = opts.tag(tag.clone());
         }
-        let row = Row::stored(
+        Row::stored(
             self.worker.clone(),
             self.args.clone(),
             self.queue.clone(),
             self.max_attempts,
             &opts,
-        );
-        let inserted = insert_row(&mut tx, schema, &row, None).await?;
-        tx.commit().await?;
-        Ok(Some(inserted))
+        )
     }
 }
 
 /// A row of `ishikari_crons`.
 #[derive(sqlx::FromRow)]
-struct CronRow {
-    name: String,
-    pattern: String,
-    timezone: String,
-    worker: String,
-    args: serde_json::Value,
-    queue: String,
-    priority: i32,
-    max_attempts: i32,
-    tags: Vec<String>,
-    catch_up: String,
-    paused: bool,
-    inserted_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+pub(crate) struct CronRow {
+    pub(crate) name: String,
+    pub(crate) pattern: String,
+    pub(crate) timezone: String,
+    pub(crate) worker: String,
+    pub(crate) args: serde_json::Value,
+    pub(crate) queue: String,
+    pub(crate) priority: i32,
+    pub(crate) max_attempts: i32,
+    pub(crate) tags: Vec<String>,
+    pub(crate) catch_up: String,
+    pub(crate) paused: bool,
+    pub(crate) inserted_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
 }
 
 /// A stored cron entry whose pattern or timezone can't be read (edited by hand): it never runs,
@@ -572,11 +621,23 @@ impl UnreadableCron {
     pub fn error(&self) -> &CronError {
         &self.error
     }
+
+    pub(crate) fn new(name: String, updated_at: DateTime<Utc>, error: CronError) -> Self {
+        Self {
+            name,
+            updated_at,
+            error,
+        }
+    }
+
+    pub(crate) fn into_error(self) -> CronError {
+        self.error
+    }
 }
 
 impl CronRow {
     /// The entry, unless its pattern or timezone can't be read.
-    fn read(self) -> Result<StoredCron, UnreadableCron> {
+    pub(crate) fn read(self) -> Result<StoredCron, UnreadableCron> {
         let timezone = Tz::from_str(&self.timezone).map_err(|e| CronError {
             pattern: self.pattern.clone(),
             reason: format!("unknown timezone {:?}: {e}", self.timezone),
@@ -589,13 +650,7 @@ impl CronRow {
             .and_then(|schedule| Ok((schedule, timezone?, catch_up?)));
         let (schedule, timezone, catch_up) = match read {
             Ok(read) => read,
-            Err(error) => {
-                return Err(UnreadableCron {
-                    name: self.name,
-                    updated_at: self.updated_at,
-                    error,
-                })
-            }
+            Err(error) => return Err(UnreadableCron::new(self.name, self.updated_at, error)),
         };
         Ok(StoredCron {
             name: self.name,
@@ -718,16 +773,116 @@ impl CronRow {
 ///
 /// Every node reads every entry on each check, and each slot it inserts is a transaction of its
 /// own: fine for thousands of entries.
+///
+/// # On SQLite
+///
+/// With the `sqlite` feature, [`Crons::of`] an engine's `Sqlite` keeps the entries in its file,
+/// and the `_in` methods take a SQLite connection or transaction. SQLite has one writer: while a
+/// caller's transaction that put, deleted, paused or resumed an entry is open, every write to
+/// the file waits for it (up to the busy timeout, then fails): every node's slot inserts, not
+/// that entry's alone, and its claims, completions and other job writes too. A slot whose insert
+/// fails is tried again while it's within
+/// [`cron_catch_up`](crate::EngineBuilder::cron_catch_up), so a transaction held longer than that
+/// loses every entry's slots due meanwhile, the engines' own too. Open such a transaction with
+/// `BEGIN IMMEDIATE` and keep it short.
 #[derive(Clone, Debug)]
 pub struct Crons {
-    pool: PgPool,
+    pool: Arc<dyn CronPool>,
     schema: Option<String>,
 }
 
+/// The pool a [`Crons`] runs its statements on, its database erased, so `Crons` is one type.
+trait CronPool: Debug + Send + Sync + 'static {
+    fn put<'a>(
+        &'a self,
+        schema: Option<&'a str>,
+        entry: &'a CronEntry,
+    ) -> BoxFuture<'a, Result<StoredCron, sqlx::Error>>;
+    fn delete<'a>(
+        &'a self,
+        schema: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<bool, sqlx::Error>>;
+    fn set_paused<'a>(
+        &'a self,
+        schema: Option<&'a str>,
+        name: &'a str,
+        paused: bool,
+    ) -> BoxFuture<'a, Result<bool, sqlx::Error>>;
+    fn run_now<'a>(
+        &'a self,
+        schema: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Inserted>, sqlx::Error>>;
+    fn read<'a>(&'a self, schema: Option<&'a str>, filter: Filter<'a>) -> BoxFuture<'a, ReadCrons>;
+}
+
+impl<D: JobDatabase> CronPool for sqlx::Pool<D> {
+    fn put<'a>(
+        &'a self,
+        schema: Option<&'a str>,
+        entry: &'a CronEntry,
+    ) -> BoxFuture<'a, Result<StoredCron, sqlx::Error>> {
+        Box::pin(async move {
+            let mut conn = self.acquire().await?;
+            D::put_cron(&mut *conn, schema, entry).await
+        })
+    }
+    fn delete<'a>(
+        &'a self,
+        schema: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<bool, sqlx::Error>> {
+        Box::pin(async move {
+            let mut conn = self.acquire().await?;
+            D::delete_cron(&mut *conn, schema, name).await
+        })
+    }
+    fn set_paused<'a>(
+        &'a self,
+        schema: Option<&'a str>,
+        name: &'a str,
+        paused: bool,
+    ) -> BoxFuture<'a, Result<bool, sqlx::Error>> {
+        Box::pin(async move {
+            let mut conn = self.acquire().await?;
+            D::set_cron_paused(&mut *conn, schema, name, paused).await
+        })
+    }
+    fn run_now<'a>(
+        &'a self,
+        schema: Option<&'a str>,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Inserted>, sqlx::Error>> {
+        Box::pin(async move {
+            let mut conn = self.acquire().await?;
+            D::run_cron_now(&mut *conn, schema, name).await
+        })
+    }
+    fn read<'a>(&'a self, schema: Option<&'a str>, filter: Filter<'a>) -> BoxFuture<'a, ReadCrons> {
+        Box::pin(async move {
+            let mut conn = self.acquire().await?;
+            D::read_crons(&mut *conn, schema, filter).await
+        })
+    }
+}
+
 impl Crons {
-    /// Entries kept in `pool`'s search path.
+    /// Entries kept in Postgres, in `pool`'s search path.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool, schema: None }
+        Self {
+            pool: Arc::new(pool),
+            schema: None,
+        }
+    }
+
+    /// The entries kept where `backend` keeps its jobs (on Postgres, in its schema), which the
+    /// engines running on it read: `Crons::of(&postgres)`, or `Crons::of(&sqlite)`.
+    pub fn of<B: Backend>(backend: &B) -> Self {
+        Self {
+            pool: Arc::new(backend.pool().clone()),
+            schema: backend.schema().map(str::to_string),
+        }
     }
 
     /// Keep entries in `schema`, as the engine's `Postgres` keeps jobs.
@@ -738,24 +893,11 @@ impl Crons {
         self
     }
 
-    /// The entries an engine's storage runs.
-    pub(crate) fn of(storage: &Postgres) -> Self {
-        Self {
-            pool: (*storage.pool).clone(),
-            schema: storage.schema().map(str::to_string),
-        }
-    }
-
-    fn table(&self) -> String {
-        qualified(self.schema.as_deref(), "ishikari_crons")
-    }
-
     /// Keep `entry`, replacing the one of its name. A change applies from now on: the slots
     /// after it insert the new job, on the new pattern. Putting an entry as it already is
     /// changes nothing. A paused entry stays paused.
     pub async fn put(&self, entry: &CronEntry) -> Result<StoredCron, sqlx::Error> {
-        let mut conn = self.pool.acquire().await?;
-        self.put_in(&mut conn, entry).await
+        self.pool.put(self.schema.as_deref(), entry).await
     }
 
     /// [`put`](Self::put) in the caller's transaction (`&mut tx`), so the entry is kept or not
@@ -770,12 +912,192 @@ impl Crons {
     ///
     /// Under `REPEATABLE READ` or `SERIALIZABLE`, a put racing another of the same name fails
     /// with a serialization error, for the caller to retry its transaction.
-    pub async fn put_in(
+    ///
+    /// On SQLite, while the transaction is open every write to the file waits, not this entry's
+    /// slots alone (see [On SQLite](Crons#on-sqlite)).
+    pub fn put_in<'c, A>(
         &self,
+        conn: A,
+        entry: &CronEntry,
+    ) -> BoxFuture<'c, Result<StoredCron, sqlx::Error>>
+    where
+        A: Acquire<'c> + Send + 'c,
+        A::Database: JobDatabase,
+    {
+        // Boxed, and owning what it needs, as `insert_with` is (see there).
+        let (schema, entry) = (self.schema.clone(), entry.clone());
+        Box::pin(async move {
+            let mut conn = conn.acquire().await?;
+            <A::Database as Store>::put_cron(&mut *conn, schema.as_deref(), &entry).await
+        })
+    }
+
+    /// Delete the entry `name`: whether there was one. Once this returns, no node inserts
+    /// another of its slots (a job already inserted still runs).
+    pub async fn delete(&self, name: &str) -> Result<bool, sqlx::Error> {
+        self.pool.delete(self.schema.as_deref(), name).await
+    }
+
+    /// [`delete`](Self::delete) in the caller's transaction (`&mut tx`). Once it commits, no
+    /// node inserts another of the entry's slots; while it's open, they wait (no other entry's
+    /// do), and if it rolls back, those still due are inserted.
+    ///
+    /// On SQLite, while the transaction is open every write to the file waits, not this entry's
+    /// slots alone (see [On SQLite](Crons#on-sqlite)).
+    pub fn delete_in<'c, A>(&self, conn: A, name: &str) -> BoxFuture<'c, Result<bool, sqlx::Error>>
+    where
+        A: Acquire<'c> + Send + 'c,
+        A::Database: JobDatabase,
+    {
+        let (schema, name) = (self.schema.clone(), name.to_string());
+        Box::pin(async move {
+            let mut conn = conn.acquire().await?;
+            <A::Database as Store>::delete_cron(&mut *conn, schema.as_deref(), &name).await
+        })
+    }
+
+    /// Pause the entry `name`: whether there is one. Once this returns, no node inserts another
+    /// of its slots (a job already inserted still runs), as after a [`delete`](Self::delete), but
+    /// it's kept, listed, and [`resume`](Self::resume)d as it was. Pausing a paused entry changes
+    /// nothing.
+    pub async fn pause(&self, name: &str) -> Result<bool, sqlx::Error> {
+        self.pool
+            .set_paused(self.schema.as_deref(), name, true)
+            .await
+    }
+
+    /// [`pause`](Self::pause) in the caller's transaction (`&mut tx`). Until it commits, the
+    /// entry's slots wait, and another pause or resume of it does too.
+    ///
+    /// On SQLite, while the transaction is open every write to the file waits, not this entry's
+    /// slots alone (see [On SQLite](Crons#on-sqlite)).
+    pub fn pause_in<'c, A>(&self, conn: A, name: &str) -> BoxFuture<'c, Result<bool, sqlx::Error>>
+    where
+        A: Acquire<'c> + Send + 'c,
+        A::Database: JobDatabase,
+    {
+        self.set_paused_in(conn, name, true)
+    }
+
+    /// Resume the entry `name`: whether there is one. It runs from now, as if it had just been
+    /// put: none of the slots while it was paused is caught up. Resuming an entry that isn't
+    /// paused changes nothing.
+    pub async fn resume(&self, name: &str) -> Result<bool, sqlx::Error> {
+        self.pool
+            .set_paused(self.schema.as_deref(), name, false)
+            .await
+    }
+
+    /// [`resume`](Self::resume) in the caller's transaction (`&mut tx`). Until it commits, the
+    /// entry's slots wait (even if it wasn't paused), and another pause or resume of it does
+    /// too.
+    ///
+    /// On SQLite, while the transaction is open every write to the file waits, not this entry's
+    /// slots alone (see [On SQLite](Crons#on-sqlite)).
+    pub fn resume_in<'c, A>(&self, conn: A, name: &str) -> BoxFuture<'c, Result<bool, sqlx::Error>>
+    where
+        A: Acquire<'c> + Send + 'c,
+        A::Database: JobDatabase,
+    {
+        self.set_paused_in(conn, name, false)
+    }
+
+    fn set_paused_in<'c, A>(
+        &self,
+        conn: A,
+        name: &str,
+        paused: bool,
+    ) -> BoxFuture<'c, Result<bool, sqlx::Error>>
+    where
+        A: Acquire<'c> + Send + 'c,
+        A::Database: JobDatabase,
+    {
+        let (schema, name) = (self.schema.clone(), name.to_string());
+        Box::pin(async move {
+            let mut conn = conn.acquire().await?;
+            <A::Database as Store>::set_cron_paused(&mut *conn, schema.as_deref(), &name, paused)
+                .await
+        })
+    }
+
+    /// Insert the job of the entry `name` now, outside its schedule (to try it, or for a "run
+    /// it now" button): its worker and args, in its queue, with its priority, max attempts and
+    /// tags, and `{"cron": name, "slot": now, "run_now": true}` in its meta, so it's found with
+    /// the entry's own. `None` if there's no such entry. A paused entry runs too. It's no slot:
+    /// the entry's next still runs on its own.
+    pub async fn run_now(&self, name: &str) -> Result<Option<Inserted>, sqlx::Error> {
+        self.pool.run_now(self.schema.as_deref(), name).await
+    }
+
+    /// [`run_now`](Self::run_now) in the caller's transaction (`&mut tx`).
+    pub fn run_now_in<'c, A>(
+        &self,
+        conn: A,
+        name: &str,
+    ) -> BoxFuture<'c, Result<Option<Inserted>, sqlx::Error>>
+    where
+        A: Acquire<'c> + Send + 'c,
+        A::Database: JobDatabase,
+    {
+        let (schema, name) = (self.schema.clone(), name.to_string());
+        Box::pin(async move {
+            let mut conn = conn.acquire().await?;
+            <A::Database as Store>::run_cron_now(&mut *conn, schema.as_deref(), &name).await
+        })
+    }
+
+    /// The entry `name`, if there is one (and it can be read).
+    pub async fn get(&self, name: &str) -> Result<Option<StoredCron>, sqlx::Error> {
+        Ok(self
+            .read(Filter::Name(name))
+            .await?
+            .into_iter()
+            .find_map(Result::ok))
+    }
+
+    /// Every entry, by name. One whose pattern or timezone can't be read (edited by hand) is
+    /// left out, with a warning.
+    pub async fn list(&self) -> Result<Vec<StoredCron>, sqlx::Error> {
+        Ok(readable(self.read(Filter::All).await?))
+    }
+
+    /// The entries whose name starts with `prefix` (case-sensitive), by name, as
+    /// [`list`](Self::list): one owner's, when their names start with it (`"tenant-42:"`).
+    pub async fn list_by_prefix(&self, prefix: &str) -> Result<Vec<StoredCron>, sqlx::Error> {
+        Ok(readable(self.read(Filter::Prefix(prefix)).await?))
+    }
+
+    /// The entries tagged `tag`, by name, as [`list`](Self::list).
+    pub async fn list_by_tag(&self, tag: &str) -> Result<Vec<StoredCron>, sqlx::Error> {
+        Ok(readable(self.read(Filter::Tag(tag)).await?))
+    }
+
+    /// Every entry, by name, with those that can't be read (edited by hand) as errors: they
+    /// never run, and [`delete`](Self::delete) deletes them.
+    pub async fn list_all(&self) -> ReadCrons {
+        self.read(Filter::All).await
+    }
+
+    /// The entries `filter` picks, by name, each read or not.
+    pub(crate) async fn read(&self, filter: Filter<'_>) -> ReadCrons {
+        self.pool.read(self.schema.as_deref(), filter).await
+    }
+}
+
+/// The Postgres statements of [`Crons`], in `Store` for `sqlx::Postgres`.
+pub(crate) mod postgres {
+    use super::*;
+
+    fn table(schema: Option<&str>) -> String {
+        qualified(schema, "ishikari_crons")
+    }
+
+    pub(crate) async fn put(
         conn: &mut PgConnection,
+        schema: Option<&str>,
         entry: &CronEntry,
     ) -> Result<StoredCron, sqlx::Error> {
-        let table = self.table();
+        let table = table(schema);
         let sql = format!(
             r#"
             WITH put AS (
@@ -823,7 +1145,7 @@ impl Crons {
             if let Some(row) = row {
                 return row
                     .read()
-                    .map_err(|u| sqlx::Error::Decode(Box::new(u.error)));
+                    .map_err(|u| sqlx::Error::Decode(Box::new(u.into_error())));
             }
         }
         Err(sqlx::Error::Protocol(
@@ -831,24 +1153,14 @@ impl Crons {
         ))
     }
 
-    /// Delete the entry `name`: whether there was one. Once this returns, no node inserts
-    /// another of its slots (a job already inserted still runs).
-    pub async fn delete(&self, name: &str) -> Result<bool, sqlx::Error> {
-        let mut conn = self.pool.acquire().await?;
-        self.delete_in(&mut conn, name).await
-    }
-
-    /// [`delete`](Self::delete) in the caller's transaction (`&mut tx`). Once it commits, no
-    /// node inserts another of the entry's slots; while it's open, they wait (no other entry's
-    /// do), and if it rolls back, those still due are inserted.
-    pub async fn delete_in(
-        &self,
+    pub(crate) async fn delete(
         conn: &mut PgConnection,
+        schema: Option<&str>,
         name: &str,
     ) -> Result<bool, sqlx::Error> {
         let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE name = $1",
-            self.table()
+            table(schema)
         )))
         .bind(name)
         .execute(conn)
@@ -856,49 +1168,15 @@ impl Crons {
         Ok(deleted.rows_affected() > 0)
     }
 
-    /// Pause the entry `name`: whether there is one. Once this returns, no node inserts another
-    /// of its slots (a job already inserted still runs), as after a [`delete`](Self::delete), but
-    /// it's kept, listed, and [`resume`](Self::resume)d as it was. Pausing a paused entry changes
-    /// nothing.
-    pub async fn pause(&self, name: &str) -> Result<bool, sqlx::Error> {
-        let mut conn = self.pool.acquire().await?;
-        self.pause_in(&mut conn, name).await
-    }
-
-    /// [`pause`](Self::pause) in the caller's transaction (`&mut tx`). Until it commits, the
-    /// entry's slots wait, and another pause or resume of it does too.
-    pub async fn pause_in(&self, conn: &mut PgConnection, name: &str) -> Result<bool, sqlx::Error> {
-        self.set_paused(conn, name, true).await
-    }
-
-    /// Resume the entry `name`: whether there is one. It runs from now, as if it had just been
-    /// put: none of the slots while it was paused is caught up. Resuming an entry that isn't
-    /// paused changes nothing.
-    pub async fn resume(&self, name: &str) -> Result<bool, sqlx::Error> {
-        let mut conn = self.pool.acquire().await?;
-        self.resume_in(&mut conn, name).await
-    }
-
-    /// [`resume`](Self::resume) in the caller's transaction (`&mut tx`). Until it commits, the
-    /// entry's slots wait (even if it wasn't paused), and another pause or resume of it does
-    /// too.
-    pub async fn resume_in(
-        &self,
-        conn: &mut PgConnection,
-        name: &str,
-    ) -> Result<bool, sqlx::Error> {
-        self.set_paused(conn, name, false).await
-    }
-
     /// Pause or resume: a new `updated_at`, so a slot read before it isn't inserted (the guard in
     /// [`StoredCron::insert_slot`]) and none from before it is caught up. Only a change moves it.
-    async fn set_paused(
-        &self,
+    pub(crate) async fn set_paused(
         conn: &mut PgConnection,
+        schema: Option<&str>,
         name: &str,
         paused: bool,
     ) -> Result<bool, sqlx::Error> {
-        let table = self.table();
+        let table = table(schema);
         // One statement that always updates the row (moving `updated_at` only on a change): it
         // waits for a transaction holding the row, and finds none if that deleted it. A check of
         // existence apart could see a row another put since, and say an entry this didn't pause
@@ -915,26 +1193,15 @@ impl Crons {
         Ok(updated.rows_affected() > 0)
     }
 
-    /// Insert the job of the entry `name` now, outside its schedule (to try it, or for a "run
-    /// it now" button): its worker and args, in its queue, with its priority, max attempts and
-    /// tags, and `{"cron": name, "slot": now, "run_now": true}` in its meta, so it's found with
-    /// the entry's own. `None` if there's no such entry. A paused entry runs too. It's no slot:
-    /// the entry's next still runs on its own.
-    pub async fn run_now(&self, name: &str) -> Result<Option<Inserted>, sqlx::Error> {
-        let mut conn = self.pool.acquire().await?;
-        self.run_now_in(&mut conn, name).await
-    }
-
-    /// [`run_now`](Self::run_now) in the caller's transaction (`&mut tx`).
-    pub async fn run_now_in(
-        &self,
+    pub(crate) async fn run_now(
         conn: &mut PgConnection,
+        schema: Option<&str>,
         name: &str,
     ) -> Result<Option<Inserted>, sqlx::Error> {
         // As stored, read or not: the job doesn't need the pattern.
         let row: Option<CronRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} WHERE name = $1",
-            self.table()
+            table(schema)
         )))
         .bind(name)
         .fetch_optional(&mut *conn)
@@ -950,48 +1217,14 @@ impl Crons {
             opts = opts.tag(tag);
         }
         let job = Row::stored(row.worker, row.args, row.queue, row.max_attempts, &opts);
-        insert_row(conn, self.schema.as_deref(), &job, None)
-            .await
-            .map(Some)
+        insert_row(conn, schema, &job, None).await.map(Some)
     }
 
-    /// The entry `name`, if there is one (and it can be read).
-    pub async fn get(&self, name: &str) -> Result<Option<StoredCron>, sqlx::Error> {
-        Ok(self
-            .read(Filter::Name(name))
-            .await?
-            .into_iter()
-            .find_map(Result::ok))
-    }
-
-    /// Every entry, by name. One whose pattern or timezone can't be read (edited by hand) is
-    /// left out, with a warning.
-    pub async fn list(&self) -> Result<Vec<StoredCron>, sqlx::Error> {
-        Ok(readable(self.read(Filter::All).await?))
-    }
-
-    /// The entries whose name starts with `prefix`, by name, as [`list`](Self::list): one
-    /// owner's, when their names start with it (`"tenant-42:"`).
-    pub async fn list_by_prefix(&self, prefix: &str) -> Result<Vec<StoredCron>, sqlx::Error> {
-        Ok(readable(self.read(Filter::Prefix(prefix)).await?))
-    }
-
-    /// The entries tagged `tag`, by name, as [`list`](Self::list).
-    pub async fn list_by_tag(&self, tag: &str) -> Result<Vec<StoredCron>, sqlx::Error> {
-        Ok(readable(self.read(Filter::Tag(tag)).await?))
-    }
-
-    /// Every entry, by name, with those that can't be read (edited by hand) as errors: they
-    /// never run, and [`delete`](Self::delete) deletes them.
-    pub async fn list_all(&self) -> Result<Vec<Result<StoredCron, UnreadableCron>>, sqlx::Error> {
-        self.read(Filter::All).await
-    }
-
-    /// The entries `filter` picks, by name, each read or not.
-    async fn read(
-        &self,
+    pub(crate) async fn read(
+        conn: &mut PgConnection,
+        schema: Option<&str>,
         filter: Filter<'_>,
-    ) -> Result<Vec<Result<StoredCron, UnreadableCron>>, sqlx::Error> {
+    ) -> ReadCrons {
         // Each served by an index: the primary key, `name text_pattern_ops` for a prefix
         // (`LIKE` with no wildcard but the last), and the GIN index on `tags`.
         let (clause, value) = match filter {
@@ -1005,18 +1238,21 @@ impl Crons {
         };
         let rows: Vec<CronRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} WHERE {clause} ORDER BY name",
-            self.table()
+            table(schema)
         )))
         .bind(value)
-        .fetch_all(&self.pool)
+        .fetch_all(conn)
         .await?;
         Ok(rows.into_iter().map(CronRow::read).collect())
     }
 }
 
+/// What reading the stored entries gives: each entry, read or not.
+pub type ReadCrons = Result<Vec<Result<StoredCron, UnreadableCron>>, sqlx::Error>;
+
 /// Which entries [`Crons::read`] reads.
 #[derive(Clone, Copy)]
-enum Filter<'a> {
+pub enum Filter<'a> {
     All,
     Name(&'a str),
     Prefix(&'a str),
@@ -1036,7 +1272,7 @@ fn escape_like(text: &str) -> String {
 }
 
 /// The entries that can be read; each that can't is left out, with a warning.
-fn readable(entries: Vec<Result<StoredCron, UnreadableCron>>) -> Vec<StoredCron> {
+pub(crate) fn readable(entries: Vec<Result<StoredCron, UnreadableCron>>) -> Vec<StoredCron> {
     entries
         .into_iter()
         .filter_map(|entry| match entry {
@@ -1100,14 +1336,14 @@ impl Entry<'_> {
     }
 
     /// The slot's job, inserted or found; `None` when the entry is no longer as it was read.
-    async fn insert_slot(
+    async fn insert_slot<S: CronStore>(
         &self,
-        storage: &Arc<Postgres>,
+        storage: &S,
         slot: DateTime<Utc>,
     ) -> Result<Option<Inserted>, sqlx::Error> {
         match self {
-            Entry::Engine(cron) => cron.insert_slot(storage.clone(), slot).await.map(Some),
-            Entry::Stored(cron) => cron.insert_slot(storage, slot).await,
+            Entry::Engine(cron) => cron.insert_slot_in(storage, slot).await.map(Some),
+            Entry::Stored(cron) => storage.insert_stored_slot(cron, slot).await,
         }
     }
 
@@ -1159,7 +1395,7 @@ impl Entry<'_> {
     /// Insert `slots`, in order, stopping at the first that fails or the entry no longer as it
     /// was read. Returns how many jobs were inserted (slots another node had inserted don't
     /// count) and how many slots are in.
-    async fn insert(&self, storage: &Arc<Postgres>, slots: &[DateTime<Utc>]) -> (usize, usize) {
+    async fn insert<S: CronStore>(&self, storage: &S, slots: &[DateTime<Utc>]) -> (usize, usize) {
         let name = self.name();
         let mut inserted = 0;
         for (done, slot) in slots.iter().copied().enumerate() {
@@ -1203,7 +1439,6 @@ struct Progress {
 /// is in.
 pub(crate) struct Checks {
     engine: Vec<Cron>,
-    stored: Crons,
     /// How far each entry is in.
     done: HashMap<Key, Progress>,
     /// The `until` of the last check that couldn't see the stored entries: the node's first, or
@@ -1223,10 +1458,9 @@ pub(crate) struct Checks {
 }
 
 impl Checks {
-    pub(crate) fn new(engine: Vec<Cron>, storage: &Postgres) -> Self {
+    pub(crate) fn new(engine: Vec<Cron>) -> Self {
         Self {
             engine,
-            stored: Crons::of(storage),
             done: HashMap::new(),
             unseen_through: None,
             last_read: Vec::new(),
@@ -1242,13 +1476,13 @@ impl Checks {
     /// tries it again. If the stored entries can't be read, those last read are tried (and owed
     /// what they can't insert: a slot's insert reads the entry's row), so a failed read is as an
     /// outage of the database is for the engine's own. Returns how many jobs were inserted.
-    pub(crate) async fn run(
+    pub(crate) async fn run<S: CronStore>(
         &mut self,
-        storage: &Arc<Postgres>,
+        storage: &S,
         floor: DateTime<Utc>,
         until: DateTime<Utc>,
     ) -> usize {
-        let read = self.read_stored().await;
+        let read = self.read_stored(storage).await;
         let unseen = read.is_none() || self.unseen_through.is_none();
         if let Some(stored) = read {
             self.last_read = stored;
@@ -1312,8 +1546,8 @@ impl Checks {
     }
 
     /// The stored entries that can be read; `None` if none could be read at all.
-    async fn read_stored(&mut self) -> Option<Vec<StoredCron>> {
-        let rows = match self.stored.read(Filter::All).await {
+    async fn read_stored<S: CronStore>(&mut self, storage: &S) -> Option<Vec<StoredCron>> {
+        let rows = match storage.read_stored_crons().await {
             Ok(rows) => rows,
             Err(e) => {
                 if !self.read_failed {
@@ -1488,6 +1722,15 @@ mod tests {
             .is_some());
         assert_eq!(db.slots("e").await, [slot]);
 
+        // Paused since it was read.
+        assert!(db.crons.pause("e").await.unwrap());
+        assert!(current
+            .insert_slot(&db.storage, at(10, 2))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(db.slots("e").await, [slot]);
+
         db.finish().await;
     }
 
@@ -1501,17 +1744,17 @@ mod tests {
         };
         let yearly = CronEntry::new("chg", "0 0 1 1 *", &Tick).unwrap();
         db.crons.put(&yearly).await.unwrap();
-        let mut checks = Checks::new(vec![], &db.storage);
+        let mut checks = Checks::new(vec![]);
         let ahead = chrono::Duration::seconds(3);
         let catch_up = chrono::Duration::seconds(10);
         let until = Utc::now() + ahead;
-        checks.run(&db.storage, until - catch_up, until).await;
+        checks.run(&*db.storage, until - catch_up, until).await;
 
         let every_second = CronEntry::new("chg", "* * * * * *", &Tick).unwrap();
         let changed = db.crons.put(&every_second).await.unwrap();
         assert!(changed.updated_at() < until);
         let until = Utc::now() + ahead;
-        checks.run(&db.storage, until - catch_up, until).await;
+        checks.run(&*db.storage, until - catch_up, until).await;
 
         assert_eq!(
             db.slots("chg").await,
@@ -1536,12 +1779,12 @@ mod tests {
         let mut tx = db.admin.begin().await.unwrap();
         assert!(db.crons.delete_in(&mut tx, "a-held").await.unwrap());
 
-        let mut checks = Checks::new(vec![], &db.storage);
+        let mut checks = Checks::new(vec![]);
         let until = Utc::now() + chrono::Duration::seconds(2);
         let floor = until - chrono::Duration::seconds(10);
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            checks.run(&db.storage, floor, until),
+            checks.run(&*db.storage, floor, until),
         )
         .await
         .expect("the check waited on the held entry");
@@ -1550,7 +1793,7 @@ mod tests {
 
         // Rolled back: the held entry's slots are still due.
         tx.rollback().await.unwrap();
-        checks.run(&db.storage, floor, until).await;
+        checks.run(&*db.storage, floor, until).await;
         assert!(!db.slots("a-held").await.is_empty());
 
         db.finish().await;
@@ -1565,7 +1808,7 @@ mod tests {
         let hourly = Cron::new("h", "0 * * * *", || Tick)
             .unwrap()
             .catch_up(catch_up);
-        let mut checks = Checks::new(vec![hourly], &db.storage);
+        let mut checks = Checks::new(vec![hourly]);
         let window = chrono::Duration::hours(5);
         let refuse = |refused: bool| {
             let sql = if refused {
@@ -1593,7 +1836,7 @@ mod tests {
             if refused {
                 refuse(true).await;
             }
-            checks.run(&db.storage, until - window, until).await;
+            checks.run(&*db.storage, until - window, until).await;
             if refused {
                 refuse(false).await;
             }
@@ -1645,7 +1888,7 @@ mod tests {
     /// A check of `checks` through `until`, catching up five hours.
     async fn check(checks: &mut Checks, db: &Db, until: DateTime<Utc>) {
         checks
-            .run(&db.storage, until - chrono::Duration::hours(5), until)
+            .run(&*db.storage, until - chrono::Duration::hours(5), until)
             .await;
     }
 
@@ -1664,7 +1907,7 @@ mod tests {
             .unwrap()
             .catch_up(catch_up);
         db.crons.put(&entry).await.unwrap();
-        let mut checks = Checks::new(vec![], &db.storage);
+        let mut checks = Checks::new(vec![]);
         let rename =
             |from: &str, to: &str| format!("ALTER TABLE {s}.{from} RENAME TO {to}", s = db.schema);
         if read_first {
@@ -1747,7 +1990,7 @@ mod tests {
         let h0 = an_hour_ahead();
         let entry = CronEntry::new("gone", "0 * * * *", &Tick).unwrap();
         db.crons.put(&entry).await.unwrap();
-        let mut checks = Checks::new(vec![], &db.storage);
+        let mut checks = Checks::new(vec![]);
         check(&mut checks, &db, h0 - minutes(10)).await;
         // Unread, and deleted meanwhile.
         let sql = |sql: &str| sql.replace("{s}", &db.schema);
@@ -1792,7 +2035,7 @@ mod tests {
                 .unwrap()
                 .catch_up(catch_up);
             db.crons.put(&v0).await.unwrap();
-            let mut checks = Checks::new(vec![], &db.storage);
+            let mut checks = Checks::new(vec![]);
             check(&mut checks, &db, h0 - minutes(10)).await;
             let mut tx = db.admin.begin().await.unwrap();
             let v1 = db
@@ -1834,7 +2077,7 @@ mod tests {
                     db.crons.put(&entry).await.unwrap();
                     db.crons.pause("late").await.unwrap();
                 }
-                let mut checks = Checks::new(vec![], &db.storage);
+                let mut checks = Checks::new(vec![]);
                 check(&mut checks, &db, h0 - minutes(10)).await;
                 let mut tx = db.admin.begin().await.unwrap();
                 if resumed {
