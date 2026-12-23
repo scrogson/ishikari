@@ -188,6 +188,7 @@ mod sealed {
 /// What an [`Engine`](crate::Engine), its queues and its stager hold: a [`Backend`] with its type
 /// erased, so they are one type whichever backend they run on. Every [`Backend`] is one.
 pub(crate) trait Storage: Debug + Send + Sync + 'static {
+    fn schema(&self) -> Option<&str>;
     fn insert_row(
         &self,
         row: Row,
@@ -264,6 +265,10 @@ pub(crate) trait Storage: Debug + Send + Sync + 'static {
 // Each method names `Backend`'s (or `Sealed`'s) explicitly: a bare `self.claim(..)` here could
 // resolve to `Storage::claim` and call itself.
 impl<B: Backend> Storage for B {
+    fn schema(&self) -> Option<&str> {
+        Backend::schema(self)
+    }
+
     fn insert_row(
         &self,
         row: Row,

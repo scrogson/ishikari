@@ -522,6 +522,28 @@ impl Engine {
         Box::pin(async move { inserted.await.map(Inserted::into_job) })
     }
 
+    /// Insert a job in the caller's transaction (`&mut *tx`), into this engine's schema, as 0.8
+    /// did.
+    #[deprecated(
+        since = "0.9.0",
+        note = "use `ishikari::insert_with(job, InsertOpts::new().schema(..), &mut *tx)`, naming \
+                the engine's schema: `ishikari::insert` alone doesn't apply it, and a job outside \
+                the engine's schema never runs"
+    )]
+    pub fn insert_tx<'c, J, A>(&self, job: J, conn: A) -> BoxFuture<'c, Result<Job, sqlx::Error>>
+    where
+        J: Debug + Serialize + Worker + Send + Sync + 'static,
+        A: sqlx::Acquire<'c> + Send + 'c,
+        A::Database: crate::JobDatabase,
+    {
+        let opts = match self.storage.schema() {
+            Some(schema) => InsertOpts::new().schema(schema),
+            None => InsertOpts::new(),
+        };
+        let inserted = crate::insert_with(job, opts, conn);
+        Box::pin(async move { inserted.await.map(Inserted::into_job) })
+    }
+
     /// Insert a job with options on this engine's storage (its schema, unless the options name
     /// another). SQLite has no schemas: there, options that name one are refused.
     pub fn insert_with<J>(

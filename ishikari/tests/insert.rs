@@ -62,6 +62,51 @@ async fn a_batch_skips_unique_duplicates() {
     db.finish().await;
 }
 
+/// 0.8's `insert_tx`, kept deprecated for a release: in the caller's transaction, into the
+/// engine's schema (which `ishikari::insert` doesn't apply).
+#[tokio::test]
+#[allow(deprecated)]
+async fn insert_tx_inserts_into_the_engines_schema_in_the_callers_transaction() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let pool = db.plain_pool().await;
+    let engine = Engine::builder("test")
+        .schema(db.schema.clone())
+        .start(Postgres::new(pool.clone()));
+
+    let mut tx = pool.begin().await.unwrap();
+    let job = engine
+        .insert_tx(Sync { town: 7, page: 1 }, &mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        db.state(job.id).await,
+        "available",
+        "in the engine's schema"
+    );
+
+    let mut tx = pool.begin().await.unwrap();
+    let dropped = engine
+        .insert_tx(Sync { town: 8, page: 1 }, &mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {}.ishikari_jobs WHERE id = $1",
+        db.schema
+    )))
+    .bind(dropped.id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "rolled back with the caller's transaction");
+
+    pool.close().await;
+    db.finish().await;
+}
+
 #[tokio::test]
 async fn an_engine_inserts_into_its_schema() {
     let Some(db) = TestDb::new().await else {
